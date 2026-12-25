@@ -1,0 +1,22 @@
+# Build outputs & response files
+out/
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+*.rsp
+*.runtimeconfig.json
+
+# Diagnostic captures & temporary test folders
+diag_08/
+diag_live/
+testrun/
+*.png
+*.jpg
+*.jpeg
+
+# One-off root diagnostic scripts (keep core benchmark_*.cs)
+/*.cs
+!benchmark_matcher.cs
+!benchmark_tracking.cs
