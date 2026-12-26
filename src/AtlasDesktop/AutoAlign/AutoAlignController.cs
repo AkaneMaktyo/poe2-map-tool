@@ -40,6 +40,7 @@ internal sealed class AutoAlignController : IDisposable
 	private int _lockedConfidence;
 	private string? _lockedSeedKey;
 	private bool _userManualOverride;
+	private volatile bool _forceMosaicRelocalize;
 	private int _lastRefinePixels;
 	private int _lastRefineIcons;
 	private DateTime _lastRefineUtc = DateTime.MinValue;
@@ -141,8 +142,10 @@ internal sealed class AutoAlignController : IDisposable
 	public void NotifyManualOrientationChanged(string? svgPath, MapOrientation orient, Func<string, string>? nameResolver, Func<IReadOnlyList<nint>> getSelfHandles)
 	{
 		// User explicitly chose an orientation -> stop background auto-calibration & set manual override so we never fight manual adjustments!
+		// Keep the stitched pixel minimap intact and immediately re-register it onto the new orientation!
 		CancelTracking();
 		_userManualOverride = true;
+		_forceMosaicRelocalize = true;
 		_lockedOrientation = orient;
 		_lockedConfidence = 80;
 		_lockedSeedKey = BuildSeedKey(_activeAreaCode, _activeSeed, svgPath);
@@ -342,7 +345,7 @@ internal sealed class AutoAlignController : IDisposable
 					UpdateCalibratedScale(res.DetectedSource, res.Best.MatchedScale);
 				}
 				OrientationReady?.Invoke(res.Best.Orientation, res, true);
-				var seeded = _playerTracker.SeedFromAlignment(template, res);
+				var seeded = SeedPlayerFromAlignment(template, res);
 				PlayerLocationUpdated?.Invoke(seeded);
 				string srcTag = res.DetectedSource == MapCaptureSource.TabOverlay ? "Tab" : "小地图";
 				EmitStatus($"已自动锁定 {res.Best.Orientation.DisplayLabel} · {res.ConfidencePercent}% [{srcTag}]", AlignVisualTone.Locked,
@@ -368,7 +371,7 @@ internal sealed class AutoAlignController : IDisposable
 				OrientationReady?.Invoke(res.Best.Orientation, res, false);
 				if (res.ConfidencePercent >= 48)
 				{
-					var seeded = _playerTracker.SeedFromAlignment(template, res);
+					var seeded = SeedPlayerFromAlignment(template, res);
 					PlayerLocationUpdated?.Invoke(seeded);
 				}
 				string srcTag = res.DetectedSource == MapCaptureSource.TabOverlay ? "Tab" : "小地图";
@@ -493,11 +496,13 @@ internal sealed class AutoAlignController : IDisposable
 
 			// Anti-regression guard: if we already have a strong locked orientation for this exact instance,
 			// do NOT overwrite it with a weak/ambiguous single-frame snapshot from an empty patch of snow/field!
+			// Still trigger mosaic-to-guide coordinate re-sync so the full map dot refreshes immediately.
 			if (sameLockedInstance && res.Status == AlignMatchStatus.Ambiguous && res.ConfidencePercent < _lockedConfidence - 12 &&
 			    res.Best.Orientation != _lockedOrientation!.Value)
 			{
+				_forceMosaicRelocalize = true;
 				string dbgSuffixKeep = saveDebugSnapshot ? " · 已存诊断图" : "";
-				EmitStatus($"保持已锁定 {_lockedOrientation.Value.DisplayLabel}（当前位置特征少 {res.ConfidencePercent}%，换向请点“换候选”）{dbgSuffixKeep}",
+				EmitStatus($"保持已锁定 {_lockedOrientation.Value.DisplayLabel}（已重对拼图坐标，换向请点“换候选”）{dbgSuffixKeep}",
 					AlignVisualTone.Locked,
 					_lastCandidates.Count > 1 ? $"候选 1/{Math.Min(8, _lastCandidates.Count)}" : null);
 				return;
@@ -519,11 +524,12 @@ internal sealed class AutoAlignController : IDisposable
 			OrientationReady?.Invoke(res.Best.Orientation, res, res.Status == AlignMatchStatus.Locked);
 			if (res.Status != AlignMatchStatus.Ambiguous || res.ConfidencePercent >= 48)
 			{
-				var seeded = _playerTracker.SeedFromAlignment(template, res);
+				var seeded = SeedPlayerFromAlignment(template, res);
 				PlayerLocationUpdated?.Invoke(seeded);
 			}
 			else
 			{
+				_forceMosaicRelocalize = true;
 				_playerTracker.Reset(svgPath, res.Best.Orientation);
 				PlayerLocationUpdated?.Invoke(null);
 			}
@@ -695,6 +701,21 @@ internal sealed class AutoAlignController : IDisposable
 		}
 	}
 
+	private PlayerLocationSnapshot SeedPlayerFromAlignment(PreparedSvgTemplate template, AlignmentResult res)
+	{
+		long epoch;
+		float wx, wy;
+		bool hasMosaic;
+		lock (_cornerAccSync)
+		{
+			epoch = _cornerAccumulator.Epoch;
+			wx = _cornerAccumulator.WorldPlayerX;
+			wy = _cornerAccumulator.WorldPlayerY;
+			hasMosaic = _cornerAccumulator.ActivePixelCount >= 35;
+		}
+		return _playerTracker.SeedMosaicAnchorFromAlignment(template, res, epoch, wx, wy, hasMosaic);
+	}
+
 	private static string? BuildSeedKey(string? areaCode, string? seed, string? svgPath)
 	{
 		if (string.IsNullOrWhiteSpace(seed) || seed == "1" || string.IsNullOrWhiteSpace(svgPath)) return null;
@@ -742,6 +763,7 @@ internal sealed class AutoAlignController : IDisposable
 
 		long lastPublishedMosaicVer = -1;
 		int idleHeartbeat = 0;
+		int consecutiveTabOnlyTicks = 0;
 
 		while (!ct.IsCancellationRequested && LivePositionTrackingEnabled)
 		{
@@ -771,19 +793,35 @@ internal sealed class AutoAlignController : IDisposable
 
 					// 1. Always keep the real-map mosaic alive & stitched (Corner live stitching + 0.5s Tab-flash full sync!)
 					LiveMosaicExport? mosaic = null;
-					int activePx = 0, iconCnt = 0;
+					int activePx = 0, iconCnt = 0, mosaicFw = frame.Width, mosaicFh = frame.Height;
+					long mosaicEpoch = 0;
+					float mosaicWx = 0f, mosaicWy = 0f, mosaicPxPerCell = 1.4f;
+					List<(float Wx, float Wy)> mosaicWorldTrail = new();
+					bool tabJustSynced = false;
+
 					lock (_cornerAccSync)
 					{
 						if (bundle.CornerMinimapExclusive)
 						{
 							_cornerAccumulator.AddAndBuild(bundle.Corner);
+							consecutiveTabOnlyTicks = 0;
 						}
 						else if (bundle.WideTab.ActiveEdgePixels >= 220)
 						{
-							_cornerAccumulator.IntegrateTabSnapshot(bundle.WideTab);
+							tabJustSynced = _cornerAccumulator.IntegrateTabSnapshot(bundle.WideTab);
+							consecutiveTabOnlyTicks++;
 						}
+
 						activePx = _cornerAccumulator.ActivePixelCount;
 						iconCnt = _cornerAccumulator.IconCount;
+						mosaicEpoch = _cornerAccumulator.Epoch;
+						mosaicWx = _cornerAccumulator.WorldPlayerX;
+						mosaicWy = _cornerAccumulator.WorldPlayerY;
+						mosaicPxPerCell = _cornerAccumulator.ScreenPxPerCanvasCell;
+						if (_cornerAccumulator.GameFrameWidth > 0) mosaicFw = _cornerAccumulator.GameFrameWidth;
+						if (_cornerAccumulator.GameFrameHeight > 0) mosaicFh = _cornerAccumulator.GameFrameHeight;
+						if (activePx >= 35) mosaicWorldTrail = _cornerAccumulator.GetWorldTrailSnapshot();
+
 						if (_cornerAccumulator.LiveMapVersion != lastPublishedMosaicVer || (++idleHeartbeat % 3 == 0))
 						{
 							mosaic = _cornerAccumulator.ExportCompanionLiveMap();
@@ -841,16 +879,52 @@ internal sealed class AutoAlignController : IDisposable
 						}
 					}
 
-					// 3. Auxiliary guide-compass player tracking (drift-free, isometric-unsquashed)
+					// 3. Single-Source-of-Truth Guide Map Position Sync:
+					//    Drive the full guide map's player dot & trail directly from the stitched pixel minimap
+					//    (+ full-mosaic global registration onto the locked 2.5D slice) so both maps stay 100% locked together!
 					PlayerLocationSnapshot? snap = null;
 					if (template != null)
 					{
-						snap = _playerTracker.TrackFrame(
-							frame.Bgra, frame.Width, frame.Height,
-							template, refined?.Best.Orientation ?? activeOri,
-							CalibratedTabScale, CalibratedCornerScale,
-							frame.ExclusionRects,
-							applyIsoUnsquash: true);
+						MapOrientation effectiveOri = refined?.Best.Orientation ?? activeOri;
+						bool forceReloc = _forceMosaicRelocalize;
+						_forceMosaicRelocalize = false;
+
+						if (refined != null)
+						{
+							snap = _playerTracker.SeedMosaicAnchorFromAlignment(
+								template, refined, mosaicEpoch, mosaicWx, mosaicWy, activePx >= 35);
+						}
+						else if (activePx >= 35 && (bundle.CornerMinimapExclusive || consecutiveTabOnlyTicks <= 2))
+						{
+							snap = _playerTracker.SyncFromStitchedMosaic(
+								template,
+								effectiveOri,
+								mosaicEpoch,
+								mosaicWx,
+								mosaicWy,
+								mosaicWorldTrail,
+								mosaicPxPerCell,
+								mosaicFw,
+								mosaicFh,
+								activePx,
+								iconCnt,
+								() => { lock (_cornerAccSync) { return _cornerAccumulator.ExportCurrentStitchedWireframe(); } },
+								CalibratedCornerScale,
+								CalibratedTabScale,
+								forceRelocalize: forceReloc,
+								applyIsoUnsquash: true,
+								tabJustSynced: tabJustSynced);
+						}
+						else
+						{
+							// Continuous Tab-open walking (>= 3 ticks without Corner): track directly on Tab with 2.5D unsquash
+							snap = _playerTracker.TrackFrame(
+								frame.Bgra, frame.Width, frame.Height,
+								template, effectiveOri,
+								CalibratedTabScale, CalibratedCornerScale,
+								frame.ExclusionRects,
+								applyIsoUnsquash: true);
+						}
 					}
 
 					return (Snap: snap, Mosaic: mosaic, Refined: refined);

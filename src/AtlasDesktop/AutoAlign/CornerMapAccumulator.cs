@@ -67,6 +67,10 @@ internal sealed class CornerMapAccumulator
 	private int _stitchedFrames;
 	private int _activePersistentPixels;
 	private long _liveMapVersion;
+	private long _epoch;
+	private int _totalShiftX;
+	private int _totalShiftY;
+	private int _lostOdomStreak;
 	private string _lastSourceLabel = "小地图";
 	private DateTime _lastUpdatedUtc = DateTime.MinValue;
 	private int _minUsedX = CanvasSize, _maxUsedX = 0, _minUsedY = CanvasSize, _maxUsedY = 0;
@@ -74,7 +78,13 @@ internal sealed class CornerMapAccumulator
 	public int StitchedFrameCount => _stitchedFrames;
 	public int ActivePixelCount => _activePersistentPixels;
 	public long LiveMapVersion => _liveMapVersion;
+	public long Epoch => _epoch;
 	public int IconCount => _icons.Count;
+	public float WorldPlayerX => _curPlayerX - _totalShiftX;
+	public float WorldPlayerY => _curPlayerY - _totalShiftY;
+	public float ScreenPxPerCanvasCell => _screenPxPerCanvasCell;
+	public int GameFrameWidth => _frameW;
+	public int GameFrameHeight => _frameH;
 	public DateTime LastUpdatedUtc => _lastUpdatedUtc;
 
 	public void Reset()
@@ -96,6 +106,10 @@ internal sealed class CornerMapAccumulator
 		_curPlayerY = CanvasSize * 0.5f;
 		_stitchedFrames = 0;
 		_activePersistentPixels = 0;
+		_totalShiftX = 0;
+		_totalShiftY = 0;
+		_lostOdomStreak = 0;
+		_epoch++;
 		_lastUpdatedUtc = DateTime.MinValue;
 		_minUsedX = CanvasSize; _maxUsedX = 0;
 		_minUsedY = CanvasSize; _maxUsedY = 0;
@@ -149,11 +163,16 @@ internal sealed class CornerMapAccumulator
 			float distPx = MathF.Sqrt(keyMoveX * keyMoveX + keyMoveY * keyMoveY);
 			if (distPx > maxRealisticStepPx)
 			{
-				// Waypoint / checkpoint teleport jump -> cleanly start fresh room until user taps Tab to merge
-				InitializeFromWireframe(corner, curRe, curIm, curPxPerOdom, curEnergy, isTab: false);
-				return corner;
+				if (++_lostOdomStreak >= 3)
+				{
+					// Confirmed waypoint / checkpoint teleport jump -> cleanly start fresh room until user taps Tab to merge
+					InitializeFromWireframe(corner, curRe, curIm, curPxPerOdom, curEnergy, isTab: false);
+					return corner;
+				}
+				return _stitchedFrames >= 2 ? ExportStitchedWireframe(corner) : corner;
 			}
 
+			_lostOdomStreak = 0;
 			if (distPx >= 3.2f)
 			{
 				nextPx = _keyPlayerX + keyMoveX / _screenPxPerCanvasCell;
@@ -171,6 +190,7 @@ internal sealed class CornerMapAccumulator
 		}
 		else if (prevOk && prevConf >= 0.36f)
 		{
+			_lostOdomStreak = 0;
 			float prevDistPx = MathF.Sqrt(prevMoveX * prevMoveX + prevMoveY * prevMoveY);
 			if (prevDistPx <= maxRealisticStepPx && prevDistPx >= 3.0f)
 			{
@@ -191,9 +211,13 @@ internal sealed class CornerMapAccumulator
 		}
 		else
 		{
-			// Both keyframe & prev-frame lost (e.g. teleported to far checkpoint) -> start clean from new room
-			InitializeFromWireframe(corner, curRe, curIm, curPxPerOdom, curEnergy, isTab: false);
-			return corner;
+			// Guard against 1-2 noisy combat/UI frames wiping out a whole stitched map; require 3 consecutive lost ticks!
+			if (++_lostOdomStreak >= 3)
+			{
+				InitializeFromWireframe(corner, curRe, curIm, curPxPerOdom, curEnergy, isTab: false);
+				return corner;
+			}
+			return _stitchedFrames >= 2 ? ExportStitchedWireframe(corner) : corner;
 		}
 
 		if (moved)
@@ -414,6 +438,19 @@ internal sealed class CornerMapAccumulator
 			float dx = (_mosaicTrail[i].X - _curPlayerX) * _screenPxPerCanvasCell;
 			float dy = (_mosaicTrail[i].Y - _curPlayerY) * _screenPxPerCanvasCell;
 			res.Add((dx, dy));
+		}
+		return res;
+	}
+
+	/// <summary>
+	/// Returns shift-invariant world trail points (unaffected by ShiftCanvas) so the full guide map stays 100% locked to the mosaic.
+	/// </summary>
+	public List<(float Wx, float Wy)> GetWorldTrailSnapshot()
+	{
+		var res = new List<(float Wx, float Wy)>(_mosaicTrail.Count);
+		for (int i = 0; i < _mosaicTrail.Count; i++)
+		{
+			res.Add((_mosaicTrail[i].X - _totalShiftX, _mosaicTrail[i].Y - _totalShiftY));
 		}
 		return res;
 	}
@@ -699,6 +736,8 @@ internal sealed class CornerMapAccumulator
 			if (nx < 4 || nx >= CanvasSize - 4 || ny < 4 || ny >= CanvasSize - 4) _mosaicTrail.RemoveAt(i);
 			else _mosaicTrail[i] = (nx, ny);
 		}
+		_totalShiftX += dx;
+		_totalShiftY += dy;
 	}
 
 	private ExtractedWireframe ExportStitchedWireframe(ExtractedWireframe latestCorner)
@@ -707,13 +746,14 @@ internal sealed class CornerMapAccumulator
 		int halfSpanY = Math.Max(48, Math.Max((int)MathF.Ceiling(_curPlayerY - _minUsedY), (int)MathF.Ceiling(_maxUsedY - _curPlayerY)) + 6);
 		int halfSpan = Math.Min(CanvasSize / 2 - 2, Math.Max(halfSpanX, halfSpanY));
 
-		int x0 = Math.Clamp((int)MathF.Round(_curPlayerX) - halfSpan, 0, CanvasSize - 1);
-		int y0 = Math.Clamp((int)MathF.Round(_curPlayerY) - halfSpan, 0, CanvasSize - 1);
-		int x1 = Math.Clamp((int)MathF.Round(_curPlayerX) + halfSpan, x0 + 1, CanvasSize - 1);
-		int y1 = Math.Clamp((int)MathF.Round(_curPlayerY) + halfSpan, y0 + 1, CanvasSize - 1);
+		// Always export symmetrically around player so wf.Roi center == exact player screen anchor even near canvas edges!
+		int pxI = (int)MathF.Round(_curPlayerX);
+		int pyI = (int)MathF.Round(_curPlayerY);
+		int x0 = pxI - halfSpan;
+		int y0 = pyI - halfSpan;
+		int outW = halfSpan * 2 + 1;
+		int outH = halfSpan * 2 + 1;
 
-		int outW = x1 - x0 + 1;
-		int outH = y1 - y0 + 1;
 		float[] outE = new float[outW * outH];
 		byte[] outK = new byte[outW * outH];
 		float[] outU = new float[outW * outH];
@@ -723,16 +763,20 @@ internal sealed class CornerMapAccumulator
 		double sumX = 0, sumY = 0, sumW = 0;
 		for (int y = 0; y < outH; y++)
 		{
-			int sRow = (y0 + y) * CanvasSize + x0;
+			int cy = y0 + y;
+			if ((uint)cy >= (uint)CanvasSize) continue;
+			int sRow = cy * CanvasSize;
 			int dRow = y * outW;
 			for (int x = 0; x < outW; x++)
 			{
-				float e = _edge[sRow + x];
+				int cx = x0 + x;
+				if ((uint)cx >= (uint)CanvasSize) continue;
+				float e = _edge[sRow + cx];
 				if (e <= 0f) continue;
 				outE[dRow + x] = e;
-				outK[dRow + x] = _persistentKind[sRow + x];
-				outU[dRow + x] = _u[sRow + x];
-				outV[dRow + x] = _v[sRow + x];
+				outK[dRow + x] = _persistentKind[sRow + cx];
+				outU[dRow + x] = _u[sRow + cx];
+				outV[dRow + x] = _v[sRow + cx];
 				active++;
 				sumX += x * e;
 				sumY += y * e;

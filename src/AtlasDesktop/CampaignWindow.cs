@@ -1760,7 +1760,9 @@ public class CampaignWindow : Window, IComponentConnector, IStyleConnector
 				SvgX = _latestPlayerLocation.SvgX,
 				SvgY = _latestPlayerLocation.SvgY,
 				Confidence = _latestPlayerLocation.ConfidencePercent,
-				Source = _latestPlayerLocation.Source == MapCaptureSource.TabOverlay ? "Tab" : "小地图",
+				Source = string.IsNullOrWhiteSpace(_latestPlayerLocation.SourceLabel)
+					? (_latestPlayerLocation.Source == MapCaptureSource.TabOverlay ? "Tab" : "小地图")
+					: _latestPlayerLocation.SourceLabel,
 				AgeMs = Math.Max(0, (long)(DateTime.UtcNow - _latestPlayerLocation.UpdatedAtUtc).TotalMilliseconds),
 				Trail = _latestPlayerLocation.Trail.Select(p => new[] { p.X, p.Y }).ToArray(),
 			};

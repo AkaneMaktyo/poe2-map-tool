@@ -633,6 +633,7 @@ function toggleViewMode() {
     viewMode = (viewMode === 'real') ? 'guide' : 'real';
   }
   updateViewButton();
+  updateHudBadges();
   resetView();
 }
 function updateViewButton() {
@@ -643,6 +644,39 @@ function updateViewButton() {
   } else {
     btn.textContent = '攻略图';
     btn.classList.remove('active');
+  }
+}
+function updateHudBadges() {
+  if (!state) return;
+  const pb = document.getElementById('playerBadge');
+  const tb = document.getElementById('targetBadge');
+  if (viewMode === 'guide' && state.hasMap) {
+    if (state.player) {
+      pb.style.display = 'block';
+      const src = state.player.source || '拼图联动';
+      pb.textContent = `完整图坐标 · ${src} ${state.player.confidence}%`;
+    } else if (state.livePlayer && state.livePlayer.activePixels >= 8) {
+      pb.style.display = 'block';
+      pb.textContent = `正在用右图校准完整图坐标...`;
+    } else {
+      pb.style.display = 'none';
+    }
+  } else if (state.livePlayer && state.livePlayer.activePixels >= 8) {
+    pb.style.display = 'block';
+    const tag = state.hasMap ? '实时真地图' : '实时真地图 · 无攻略图';
+    pb.textContent = `${tag} · ${state.livePlayer.source} · ${state.livePlayer.stitchedFrames}帧`;
+  } else if (state.player) {
+    pb.style.display = 'block';
+    pb.textContent = `完整图坐标 · ${state.player.source || '定位'} ${state.player.confidence}%`;
+  } else {
+    pb.style.display = 'none';
+  }
+
+  if (state.hasMap && state.targetLabel && typeof state.targetBearingRad === 'number') {
+    tb.style.display = 'block';
+    tb.textContent = `↗ ${state.targetLabel}`;
+  } else {
+    tb.style.display = 'none';
   }
 }
 
@@ -1111,25 +1145,7 @@ async function pollState() {
     document.getElementById('btnTrack').classList.toggle('active', !!state.liveTrackEnabled);
     document.getElementById('btnTrack').textContent = state.liveTrackEnabled ? '追踪:开' : '追踪:关';
 
-    const pb = document.getElementById('playerBadge');
-    const tb = document.getElementById('targetBadge');
-    if (state.livePlayer && state.livePlayer.activePixels >= 8) {
-      pb.style.display = 'block';
-      const tag = state.hasMap ? '实时真地图' : '实时真地图 · 无攻略图';
-      pb.textContent = `${tag} · ${state.livePlayer.source} · ${state.livePlayer.stitchedFrames}帧`;
-    } else if (state.player) {
-      pb.style.display = 'block';
-      pb.textContent = `攻略参考定位 · 置信 ${state.player.confidence}%`;
-    } else {
-      pb.style.display = 'none';
-    }
-
-    if (state.hasMap && state.targetLabel && typeof state.targetBearingRad === 'number') {
-      tb.style.display = 'block';
-      tb.textContent = `↗ ${state.targetLabel}`;
-    } else {
-      tb.style.display = 'none';
-    }
+    updateHudBadges();
 
     if (state.hasMap && state.mapFile && state.mapFile !== loadedMapFile) {
       await fetchGeometry(state.mapFile);

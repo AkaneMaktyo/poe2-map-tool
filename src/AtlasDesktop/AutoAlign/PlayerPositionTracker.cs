@@ -15,6 +15,7 @@ internal sealed class PlayerLocationSnapshot
 	public required float GridY { get; init; }
 	public required int ConfidencePercent { get; init; }
 	public required MapCaptureSource Source { get; init; }
+	public string? SourceLabel { get; init; }
 	public required DateTime UpdatedAtUtc { get; init; }
 	public required List<SvgPoint> Trail { get; init; }
 	public required long ElapsedMs { get; init; }
@@ -54,6 +55,7 @@ internal sealed class PlayerPositionTracker
 	private float _lastSvgY;
 	private int _lastConfidence;
 	private MapCaptureSource _lastSource = MapCaptureSource.None;
+	private string? _lastSourceLabel;
 	private DateTime _lastUpdateUtc = DateTime.MinValue;
 	private readonly List<SvgPoint> _trail = new(MaxTrailPoints);
 
@@ -79,11 +81,6 @@ internal sealed class PlayerPositionTracker
 	private float _prevFrameEnergy;
 	private DateTime _prevFrameUtc = DateTime.MinValue;
 
-	// Anti-teleport guard for template global relock (requires 3 consecutive ticks with consistent offset vector)
-	private float _pendingOffX;
-	private float _pendingOffY;
-	private int _pendingJumpHits;
-
 	// 2-tick confirmation guard for distant icon jumps (>10 grid cells)
 	private float _pendingIconGx;
 	private float _pendingIconGy;
@@ -94,6 +91,25 @@ internal sealed class PlayerPositionTracker
 	private float _pendingInitGy;
 	private int _pendingInitHits;
 
+	// Single-source-of-truth Mosaic-to-Guide rigid coupling state:
+	// Maps shift-invariant pixel stitched mosaic coords (Wx, Wy) directly into the locked full guide map slice!
+	private bool _hasMosaicAnchor;
+	private long _mosaicAnchorEpoch = -1;
+	private float _mosaicAnchorWx;
+	private float _mosaicAnchorWy;
+	private float _mosaicAnchorGx;
+	private float _mosaicAnchorGy;
+	private float _mosaicAnchorScale = 1.22f;
+	private int _mosaicAnchorConf;
+	private DateTime _lastMosaicRegUtc = DateTime.MinValue;
+	private int _lastMosaicRegPx;
+	private int _lastMosaicRegIcons;
+	private float _lastMosaicRegWx;
+	private float _lastMosaicRegWy;
+	private float _pendingMosaicGlobGx;
+	private float _pendingMosaicGlobGy;
+	private int _pendingMosaicGlobHits;
+
 	public void Reset(string? svgPath = null, MapOrientation? orientation = null)
 	{
 		lock (_sync)
@@ -103,15 +119,26 @@ internal sealed class PlayerPositionTracker
 			_hasPosition = false;
 			_lastConfidence = 0;
 			_lastSource = MapCaptureSource.None;
+			_lastSourceLabel = null;
 			_lastUpdateUtc = DateTime.MinValue;
 			_trail.Clear();
 			_isMoving = false;
 			_stillTicks = 0;
-			_pendingJumpHits = 0;
 			_pendingIconHits = 0;
 			_pendingInitHits = 0;
+			ResetMosaicAnchorLocked();
 			ClearOdometryLocked();
 		}
+	}
+
+	private void ResetMosaicAnchorLocked()
+	{
+		_hasMosaicAnchor = false;
+		_mosaicAnchorEpoch = -1;
+		_lastMosaicRegUtc = DateTime.MinValue;
+		_lastMosaicRegPx = 0;
+		_lastMosaicRegIcons = 0;
+		_pendingMosaicGlobHits = 0;
 	}
 
 	private void ClearOdometryLocked()
@@ -164,12 +191,661 @@ internal sealed class PlayerPositionTracker
 			_trail.Add(svgPt);
 			_isMoving = false;
 			_stillTicks = 0;
-			_pendingJumpHits = 0;
 			_pendingIconHits = 0;
 			_pendingInitHits = 0;
+			_lastSourceLabel = alignment.DetectedSource == MapCaptureSource.TabOverlay ? "Tab" : "小地图";
 			ClearOdometryLocked();
 			return BuildSnapshotLocked(alignment.ElapsedMs);
 		}
+	}
+
+	/// <summary>
+	/// Seeds BOTH the guide-map player dot AND the pixel-mosaic rigid coupling anchor directly from a fresh alignment,
+	/// so the right-hand stitched pixel minimap and the full guide map stay locked together from tick 0!
+	/// </summary>
+	public PlayerLocationSnapshot SeedMosaicAnchorFromAlignment(
+		PreparedSvgTemplate template,
+		AlignmentResult alignment,
+		long mosaicEpoch,
+		float mosaicWorldX,
+		float mosaicWorldY,
+		bool mosaicHasData)
+	{
+		var snap = SeedFromAlignment(template, alignment);
+		if (mosaicHasData)
+		{
+			lock (_sync)
+			{
+				_hasMosaicAnchor = true;
+				_mosaicAnchorEpoch = mosaicEpoch;
+				_mosaicAnchorWx = mosaicWorldX;
+				_mosaicAnchorWy = mosaicWorldY;
+				_mosaicAnchorGx = snap.GridX;
+				_mosaicAnchorGy = snap.GridY;
+				_mosaicAnchorScale = Math.Clamp(alignment.Best.MatchedScale, 0.65f, 2.05f);
+				_mosaicAnchorConf = alignment.ConfidencePercent;
+				_lastMosaicRegUtc = DateTime.UtcNow;
+				_lastMosaicRegWx = mosaicWorldX;
+				_lastMosaicRegWy = mosaicWorldY;
+				_pendingMosaicGlobHits = 0;
+				_lastSourceLabel = "拼图联动";
+				return BuildSnapshotLocked(alignment.ElapsedMs);
+			}
+		}
+		return snap;
+	}
+
+	/// <summary>
+	/// Single-Source-of-Truth Real-Time Sync:
+	/// Uses the continuously growing pixel stitched minimap (CornerMapAccumulator) to:
+	/// 1) Globally register the ENTIRE explored pixel map (all rooms + discovered icons + walked trail) onto the locked
+	///    2.5D full guide map slice (eliminating single-peephole ambiguity and vertical 0.78 distortion!), AND
+	/// 2) Drive the full guide map's player dot and breadcrumb trail in exact 1:1 lockstep with the pixel stitched minimap!
+	/// </summary>
+	public PlayerLocationSnapshot? SyncFromStitchedMosaic(
+		PreparedSvgTemplate template,
+		MapOrientation lockedOrientation,
+		long mosaicEpoch,
+		float mosaicWorldX,
+		float mosaicWorldY,
+		IReadOnlyList<(float Wx, float Wy)> mosaicWorldTrail,
+		float screenPxPerCanvasCell,
+		int gameFrameW,
+		int gameFrameH,
+		int activeMosaicPixels,
+		int mosaicIconCount,
+		Func<ExtractedWireframe?> getStitchedWireframe,
+		float? calibratedCornerScale,
+		float? calibratedTabScale,
+		bool forceRelocalize = false,
+		bool applyIsoUnsquash = true,
+		bool tabJustSynced = false)
+	{
+		if (activeMosaicPixels < 35 || gameFrameW <= 0 || gameFrameH <= 0 || screenPxPerCanvasCell <= 0.1f)
+		{
+			return GetCurrentSnapshot();
+		}
+
+		Stopwatch sw = Stopwatch.StartNew();
+		OrientedTemplateSlice slice = FindSlice(template, lockedOrientation);
+		float yScale = applyIsoUnsquash ? MapOrientationMatcher.InvIsoSquashY : 1f;
+		float fineRotRad = ComputeFineRotationRad(lockedOrientation, slice.Orientation);
+		float fineCos = MathF.Cos(fineRotRad);
+		float fineSin = MathF.Sin(fineRotRad);
+		float heightNorm = 1080f / Math.Max(480, gameFrameH);
+
+		bool needReg;
+		bool hasAnchor;
+		float anchorWx, anchorWy, anchorGx, anchorGy, anchorScale;
+		int anchorConf;
+
+		lock (_sync)
+		{
+			bool contextChanged =
+				!string.Equals(_activeSvgPath, template.SvgPath, StringComparison.OrdinalIgnoreCase) ||
+				_activeOrientation != lockedOrientation ||
+				_mosaicAnchorEpoch != mosaicEpoch;
+
+			if (contextChanged)
+			{
+				_activeSvgPath = template.SvgPath;
+				_activeOrientation = lockedOrientation;
+				_hasPosition = false;
+				_trail.Clear();
+				_pendingIconHits = 0;
+				_pendingInitHits = 0;
+				ResetMosaicAnchorLocked();
+				ClearOdometryLocked();
+				forceRelocalize = true;
+			}
+
+			hasAnchor = _hasMosaicAnchor;
+			anchorWx = _mosaicAnchorWx;
+			anchorWy = _mosaicAnchorWy;
+			anchorGx = _mosaicAnchorGx;
+			anchorGy = _mosaicAnchorGy;
+			anchorScale = _mosaicAnchorScale;
+			anchorConf = _mosaicAnchorConf;
+
+			double secSinceReg = (DateTime.UtcNow - _lastMosaicRegUtc).TotalSeconds;
+			float movedSinceReg = MathF.Sqrt(
+				(mosaicWorldX - _lastMosaicRegWx) * (mosaicWorldX - _lastMosaicRegWx) +
+				(mosaicWorldY - _lastMosaicRegWy) * (mosaicWorldY - _lastMosaicRegWy));
+			bool grewEnough = (activeMosaicPixels - _lastMosaicRegPx) >= 160 ||
+			                  mosaicIconCount > _lastMosaicRegIcons ||
+			                  movedSinceReg >= 14f;
+
+			needReg = !hasAnchor || forceRelocalize || tabJustSynced ||
+			          (secSinceReg >= 2.0 && (grewEnough || secSinceReg >= 6.5));
+		}
+
+		// Predict current guide grid position from existing anchor (if any) before running registration
+		float predGx = anchorGx, predGy = anchorGy;
+		if (hasAnchor)
+		{
+			float gridPerScreenPxPred = (anchorScale * heightNorm) / template.SvgUnitsPerGridPixel;
+			float dxScr = (mosaicWorldX - anchorWx) * screenPxPerCanvasCell;
+			float dyScr = (mosaicWorldY - anchorWy) * screenPxPerCanvasCell;
+			ScreenDeltaToSliceGridDelta(dxScr, dyScr, gridPerScreenPxPred, yScale, fineCos, fineSin, out float dGx, out float dGy);
+			predGx = anchorGx + dGx;
+			predGy = anchorGy + dGy;
+		}
+
+		string? regSourceLabel = null;
+		if (needReg)
+		{
+			ExtractedWireframe? stitchedWf = getStitchedWireframe();
+			if (stitchedWf != null && stitchedWf.ActiveEdgePixels >= 35)
+			{
+				if (TryRegisterFullMosaicOnSlice(
+					stitchedWf, template, slice, yScale, fineRotRad, fineCos, fineSin,
+					mosaicWorldTrail, mosaicWorldX, mosaicWorldY, screenPxPerCanvasCell,
+					calibratedCornerScale, calibratedTabScale, hasAnchor, predGx, predGy,
+					out float candGx, out float candGy, out float candScale, out int candConf,
+					out int candTier, out float candScore, out float candPsr, out float existingScore))
+				{
+					lock (_sync)
+					{
+						_lastMosaicRegUtc = DateTime.UtcNow;
+						_lastMosaicRegPx = activeMosaicPixels;
+						_lastMosaicRegIcons = mosaicIconCount;
+						_lastMosaicRegWx = mosaicWorldX;
+						_lastMosaicRegWy = mosaicWorldY;
+
+						if (!hasAnchor || forceRelocalize || tabJustSynced)
+						{
+							// Immediate clean anchor lock (on zone entry, orientation change, manual calibrate, or Tab-flash sync)
+							_hasMosaicAnchor = true;
+							_mosaicAnchorEpoch = mosaicEpoch;
+							_mosaicAnchorWx = mosaicWorldX;
+							_mosaicAnchorWy = mosaicWorldY;
+							_mosaicAnchorGx = candGx;
+							_mosaicAnchorGy = candGy;
+							_mosaicAnchorScale = Math.Clamp(candScale, 0.65f, 2.05f);
+							_mosaicAnchorConf = candConf;
+							_pendingMosaicGlobHits = 0;
+							if (candTier <= 2 || candPsr >= 2.6f)
+							{
+								_activeCornerScale = _hasCornerScale ? _activeCornerScale * 0.7f + candScale * 0.3f : candScale;
+								_hasCornerScale = true;
+							}
+							regSourceLabel = tabJustSynced ? "Tab联动" : (candTier <= 2 ? "拼图+图标" : "拼图联动");
+						}
+						else
+						{
+							float errDist = MathF.Sqrt((candGx - predGx) * (candGx - predGx) + (candGy - predGy) * (candGy - predGy));
+							if (errDist <= 10.5f && (candTier <= 2 || (candPsr >= 2.05f && candScore >= 0.28f)))
+							{
+								// Smooth local drift & scale correction (zero visible jump!)
+								float alpha = candTier == 1 ? 0.62f : (candTier == 2 ? 0.48f : 0.30f);
+								float blendedGx = predGx * (1f - alpha) + candGx * alpha;
+								float blendedGy = predGy * (1f - alpha) + candGy * alpha;
+								_mosaicAnchorWx = mosaicWorldX;
+								_mosaicAnchorWy = mosaicWorldY;
+								_mosaicAnchorGx = blendedGx;
+								_mosaicAnchorGy = blendedGy;
+								_mosaicAnchorScale = Math.Clamp(_mosaicAnchorScale * 0.76f + candScale * 0.24f, 0.65f, 2.05f);
+								_mosaicAnchorConf = Math.Max(candConf, (int)(_mosaicAnchorConf * 0.5f + candConf * 0.5f));
+								_pendingMosaicGlobHits = 0;
+								if (candTier <= 2 || candPsr >= 2.6f)
+								{
+									_activeCornerScale = _hasCornerScale ? _activeCornerScale * 0.75f + candScale * 0.25f : candScale;
+									_hasCornerScale = true;
+								}
+								regSourceLabel = candTier <= 2 ? "拼图+图标" : "拼图联动";
+							}
+							else if (errDist > 10.5f)
+							{
+								// Global re-anchor when the growing full stitched map unambiguously proves a better location!
+								bool strongGlobal =
+									(candTier == 1 && candConf >= 85) ||
+									(candTier == 2 && candConf >= 72 && candScore >= existingScore + 0.08f) ||
+									(candScore >= existingScore + 0.11f && candPsr >= 2.25f);
+
+								if (strongGlobal)
+								{
+									if (candTier == 1 && candConf >= 85)
+									{
+										_pendingMosaicGlobHits = 2;
+									}
+									else
+									{
+										float pdx = candGx - _pendingMosaicGlobGx;
+										float pdy = candGy - _pendingMosaicGlobGy;
+										if (_pendingMosaicGlobHits > 0 && pdx * pdx + pdy * pdy <= 64f)
+										{
+											_pendingMosaicGlobHits++;
+											_pendingMosaicGlobGx = _pendingMosaicGlobGx * 0.5f + candGx * 0.5f;
+											_pendingMosaicGlobGy = _pendingMosaicGlobGy * 0.5f + candGy * 0.5f;
+										}
+										else
+										{
+											_pendingMosaicGlobGx = candGx;
+											_pendingMosaicGlobGy = candGy;
+											_pendingMosaicGlobHits = 1;
+										}
+									}
+
+									if (_pendingMosaicGlobHits >= 2)
+									{
+										_mosaicAnchorEpoch = mosaicEpoch;
+										_mosaicAnchorWx = mosaicWorldX;
+										_mosaicAnchorWy = mosaicWorldY;
+										_mosaicAnchorGx = candGx;
+										_mosaicAnchorGy = candGy;
+										_mosaicAnchorScale = Math.Clamp(candScale, 0.65f, 2.05f);
+										_mosaicAnchorConf = candConf;
+										_pendingMosaicGlobHits = 0;
+										regSourceLabel = candTier <= 2 ? "拼图+图标" : "拼图重锁";
+									}
+								}
+								else
+								{
+									_pendingMosaicGlobHits = 0;
+								}
+							}
+						}
+
+						hasAnchor = _hasMosaicAnchor;
+						anchorWx = _mosaicAnchorWx;
+						anchorWy = _mosaicAnchorWy;
+						anchorGx = _mosaicAnchorGx;
+						anchorGy = _mosaicAnchorGy;
+						anchorScale = _mosaicAnchorScale;
+						anchorConf = _mosaicAnchorConf;
+					}
+				}
+				else
+				{
+					lock (_sync) { _lastMosaicRegUtc = DateTime.UtcNow; }
+				}
+			}
+		}
+
+		if (!hasAnchor)
+		{
+			return GetCurrentSnapshot();
+		}
+
+		// Project exact live player position AND full walked breadcrumb trail directly from the stitched pixel minimap!
+		float gridPerScreenPx = (anchorScale * heightNorm) / template.SvgUnitsPerGridPixel;
+		float dxScreen = (mosaicWorldX - anchorWx) * screenPxPerCanvasCell;
+		float dyScreen = (mosaicWorldY - anchorWy) * screenPxPerCanvasCell;
+		ScreenDeltaToSliceGridDelta(dxScreen, dyScreen, gridPerScreenPx, yScale, fineCos, fineSin, out float curDGx, out float curDGy);
+		float curGx = anchorGx + curDGx;
+		float curGy = anchorGy + curDGy;
+		ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref curGx, ref curGy, maxRadius: 4);
+
+		SvgPoint curSvg = SliceGridToSvg(template, slice.Orientation, curGx, curGy);
+
+		// Project mosaic trail 1:1 into guide-map SVG coords so both maps share the exact same path shape!
+		var projectedTrail = new List<SvgPoint>(Math.Min(MaxTrailPoints, mosaicWorldTrail.Count + 1));
+		if (mosaicWorldTrail.Count > 0)
+		{
+			int step = Math.Max(1, (int)Math.Ceiling((double)mosaicWorldTrail.Count / (MaxTrailPoints - 1)));
+			for (int i = 0; i < mosaicWorldTrail.Count; i += step)
+			{
+				var pt = mosaicWorldTrail[i];
+				ScreenDeltaToSliceGridDelta(
+					(pt.Wx - anchorWx) * screenPxPerCanvasCell,
+					(pt.Wy - anchorWy) * screenPxPerCanvasCell,
+					gridPerScreenPx, yScale, fineCos, fineSin,
+					out float tDGx, out float tDGy);
+				float tGx = anchorGx + tDGx;
+				float tGy = anchorGy + tDGy;
+				ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref tGx, ref tGy, maxRadius: 4);
+				projectedTrail.Add(SliceGridToSvg(template, slice.Orientation, tGx, tGy));
+			}
+		}
+		if (projectedTrail.Count == 0 ||
+		    MathF.Abs(projectedTrail[^1].X - curSvg.X) + MathF.Abs(projectedTrail[^1].Y - curSvg.Y) > 1.5f)
+		{
+			projectedTrail.Add(curSvg);
+		}
+
+		lock (_sync)
+		{
+			_hasPosition = true;
+			_smoothGridX = curGx;
+			_smoothGridY = curGy;
+			_lastSvgX = curSvg.X;
+			_lastSvgY = curSvg.Y;
+			_lastConfidence = Math.Clamp(anchorConf, 35, 98);
+			_lastSource = tabJustSynced ? MapCaptureSource.TabOverlay : MapCaptureSource.CornerMinimap;
+			if (!string.IsNullOrWhiteSpace(regSourceLabel))
+			{
+				_lastSourceLabel = regSourceLabel;
+			}
+			else if (string.IsNullOrWhiteSpace(_lastSourceLabel))
+			{
+				_lastSourceLabel = "拼图联动";
+			}
+			_lastUpdateUtc = DateTime.UtcNow;
+			_trail.Clear();
+			_trail.AddRange(projectedTrail);
+			return BuildSnapshotLocked(sw.ElapsedMilliseconds);
+		}
+	}
+
+	private bool TryRegisterFullMosaicOnSlice(
+		ExtractedWireframe stitchedWf,
+		PreparedSvgTemplate template,
+		OrientedTemplateSlice slice,
+		float yScale,
+		float fineRotRad,
+		float fineCos,
+		float fineSin,
+		IReadOnlyList<(float Wx, float Wy)> mosaicWorldTrail,
+		float curWorldX,
+		float curWorldY,
+		float screenPxPerCanvasCell,
+		float? calibratedCornerScale,
+		float? calibratedTabScale,
+		bool hasExistingAnchor,
+		float predGx,
+		float predGy,
+		out float bestGx,
+		out float bestGy,
+		out float bestScale,
+		out int bestConf,
+		out int bestTier,
+		out float bestCombinedScore,
+		out float bestPsr,
+		out float existingAnchorScore)
+	{
+		bestGx = predGx; bestGy = predGy; bestScale = calibratedCornerScale ?? 1.22f;
+		bestConf = 0; bestTier = 3; bestCombinedScore = float.NegativeInfinity; bestPsr = 0f;
+		existingAnchorScore = float.NegativeInfinity;
+
+		int frameW = stitchedWf.GameFrameWidth;
+		int frameH = stitchedWf.GameFrameHeight;
+		float? preferredScale = calibratedCornerScale ?? calibratedTabScale;
+
+		// Tier 1: Multi-Icon Wall-Verified Exact Pin on the ENTIRE accumulated stitched mosaic!
+		if (TryLocalizeByIconsVerified(stitchedWf, template, slice, frameW, frameH, preferredScale,
+			    out float iconGx, out float iconGy, out float iconScale, out int iconConf, yScale, fineRotRad))
+		{
+			bestGx = iconGx; bestGy = iconGy; bestScale = iconScale;
+			bestConf = iconConf; bestTier = 1; bestCombinedScore = 1.25f; bestPsr = 5.0f;
+			return true;
+		}
+
+		// Tier 2: Single-Entrance Footprint Projection on the ENTIRE accumulated stitched mosaic!
+		if (TryLocalizeByEntranceFootprint(stitchedWf, template, slice, frameW, frameH, preferredScale,
+			    out float entGx, out float entGy, out float entScale, out int entConf, yScale, fineRotRad))
+		{
+			float trailOk = EvaluateMosaicTrailContainment(
+				mosaicWorldTrail, curWorldX, curWorldY, screenPxPerCanvasCell,
+				entGx, entGy, (entScale * (1080f / Math.Max(480, frameH))) / template.SvgUnitsPerGridPixel,
+				yScale, fineCos, fineSin, slice);
+			if (trailOk >= 0.68f)
+			{
+				bestGx = entGx; bestGy = entGy; bestScale = entScale;
+				bestConf = entConf; bestTier = 2; bestCombinedScore = 0.92f + 0.12f * trailOk; bestPsr = 3.8f;
+				return true;
+			}
+		}
+
+		// Tier 3: Full-Mosaic Multi-Scale 2D FFT Top-5 Peak Search + Walked-Trail Containment + Icon Proximity Bonus!
+		float baseScale = preferredScale is >= 0.62f and <= 2.15f
+			? preferredScale.Value
+			: (_hasCornerScale ? _activeCornerScale : 1.22f);
+		float[] scales = (preferredScale.HasValue || _hasCornerScale)
+			? new[] { Math.Clamp(baseScale * 0.86f, 0.62f, 2.10f), Math.Clamp(baseScale * 0.94f, 0.62f, 2.10f), baseScale, Math.Clamp(baseScale * 1.07f, 0.62f, 2.10f), Math.Clamp(baseScale * 1.16f, 0.62f, 2.10f) }
+			: new[] { 0.78f, 0.92f, 1.08f, 1.24f, 1.42f, 1.64f, 1.88f };
+
+		int n = slice.GridSize;
+		int total = n * n;
+		int halfN = n / 2;
+		float heightNorm = 1080f / Math.Max(480, frameH);
+		float playerScreenX = stitchedWf.Roi.X + stitchedWf.Roi.Width * 0.50f;
+		float playerScreenY = stitchedWf.Roi.Y + stitchedWf.Roi.Height * 0.50f;
+
+		float[] edgeCorrRe = new float[total];
+		float[] edgeCorrIm = new float[total];
+		float[] orientCorrRe = new float[total];
+		float[] orientCorrIm = new float[total];
+		float[] scoreMap = new float[total];
+		int margin = Math.Max(6, n / 12);
+
+		var topPeaks = new List<(int X, int Y, float Sc)>(8);
+
+		foreach (float scale in scales)
+		{
+			float gridPerScreenPx = (scale * heightNorm) / template.SvgUnitsPerGridPixel;
+			if (!BuildCenteredObservationSpectraWithHalo(
+				stitchedWf, playerScreenX, playerScreenY, n, gridPerScreenPx,
+				out float[] obsEdgeRe, out float[] obsEdgeIm,
+				out float[] obsOrientRe, out float[] obsOrientIm,
+				out float posEnergy, out float span,
+				yScale, fineRotRad))
+			{
+				continue;
+			}
+
+			if (span < 8f || span > n * 0.95f || posEnergy < 9f) continue;
+
+			Fft2D.CrossCorrelateSpectral(slice.EdgeSpecRe, slice.EdgeSpecIm, obsEdgeRe, obsEdgeIm, edgeCorrRe, edgeCorrIm, n);
+			Fft2D.CrossCorrelateSpectral(slice.OrientSpecRe, slice.OrientSpecIm, obsOrientRe, obsOrientIm, orientCorrRe, orientCorrIm, n);
+
+			float invE = 1f / MathF.Max(1f, posEnergy);
+			Array.Fill(scoreMap, float.NegativeInfinity);
+
+			double sumAll = 0, sumAllSq = 0;
+			int cntAll = 0;
+
+			for (int py = margin; py < n - margin; py++)
+			{
+				int ty = (py - halfN + n) & (n - 1);
+				int corrRow = ty * n;
+				int tplRow = py * n;
+				for (int px = margin; px < n - margin; px++)
+				{
+					int tx = (px - halfN + n) & (n - 1);
+					int cIdx = corrRow + tx;
+					float edgeOv = edgeCorrRe[cIdx] * invE;
+					if (edgeOv < 0.01f) continue;
+
+					float orientOv = orientCorrRe[cIdx] * invE;
+					float locNorm = 1f / (0.90f + 0.32f * slice.LocalEnergy[tplRow + px]);
+					float sc = (0.64f * orientOv + 0.36f * edgeOv) * locNorm;
+					sc += IsWalkableNear(slice.WalkableMask, n, px, py) ? 0.045f : -0.10f;
+					scoreMap[tplRow + px] = sc;
+					sumAll += sc;
+					sumAllSq += sc * sc;
+					cntAll++;
+				}
+			}
+
+			if (cntAll < 10) continue;
+			float mean = (float)(sumAll / cntAll);
+			float std = MathF.Sqrt(MathF.Max(1e-5f, (float)(sumAllSq / cntAll) - mean * mean));
+
+			// Evaluate existing anchor on this exact same full-mosaic scoreMap for apples-to-apples global comparison
+			if (hasExistingAnchor)
+			{
+				int exX = Math.Clamp((int)MathF.Round(predGx), margin, n - margin - 1);
+				int exY = Math.Clamp((int)MathF.Round(predGy), margin, n - margin - 1);
+				float exLocalPeak = float.NegativeInfinity;
+				for (int dy = -3; dy <= 3; dy++)
+				{
+					int r = (exY + dy) * n;
+					for (int dx = -3; dx <= 3; dx++)
+					{
+						float v = scoreMap[r + exX + dx];
+						if (v > exLocalPeak) exLocalPeak = v;
+					}
+				}
+				if (float.IsFinite(exLocalPeak))
+				{
+					float exTrail = EvaluateMosaicTrailContainment(
+						mosaicWorldTrail, curWorldX, curWorldY, screenPxPerCanvasCell,
+						predGx, predGy, gridPerScreenPx, yScale, fineCos, fineSin, slice);
+					float exIcon = EvaluateMosaicIconBonus(
+						stitchedWf, playerScreenX, playerScreenY, predGx, predGy, gridPerScreenPx, yScale, fineCos, fineSin, slice);
+					float exCombined = exLocalPeak + (mosaicWorldTrail.Count >= 4 ? (exTrail >= 0.80f ? 0.07f : (exTrail < 0.60f ? -0.26f : 0f)) : 0f) + exIcon;
+					if (exCombined > existingAnchorScore) existingAnchorScore = exCombined;
+				}
+			}
+
+			// Extract Top-5 spatially distinct peaks (>= 10 grid cells apart)
+			topPeaks.Clear();
+			for (int k = 0; k < 5; k++)
+			{
+				float pkVal = float.NegativeInfinity;
+				int pkX = -1, pkY = -1;
+				for (int py = margin; py < n - margin; py++)
+				{
+					int row = py * n;
+					for (int px = margin; px < n - margin; px++)
+					{
+						float v = scoreMap[row + px];
+						if (v <= pkVal) continue;
+						bool nearExisting = false;
+						for (int e = 0; e < topPeaks.Count; e++)
+						{
+							int dx = px - topPeaks[e].X, dy = py - topPeaks[e].Y;
+							if (dx * dx + dy * dy < 100) { nearExisting = true; break; }
+						}
+						if (!nearExisting) { pkVal = v; pkX = px; pkY = py; }
+					}
+				}
+				if (pkX < 0 || pkVal < 0.10f) break;
+				topPeaks.Add((pkX, pkY, pkVal));
+			}
+
+			foreach (var pk in topPeaks)
+			{
+				RefineSubPixelPeak(scoreMap, n, pk.X, pk.Y, out float rx, out float ry);
+				float psr = (pk.Sc - mean) / std;
+
+				float trailIn = EvaluateMosaicTrailContainment(
+					mosaicWorldTrail, curWorldX, curWorldY, screenPxPerCanvasCell,
+					rx, ry, gridPerScreenPx, yScale, fineCos, fineSin, slice);
+				float trailAdj = mosaicWorldTrail.Count >= 4
+					? (trailIn >= 0.85f ? 0.08f : (trailIn >= 0.70f ? 0.02f : (trailIn < 0.55f ? -0.30f : -0.10f)))
+					: 0f;
+
+				float iconBonus = EvaluateMosaicIconBonus(
+					stitchedWf, playerScreenX, playerScreenY, rx, ry, gridPerScreenPx, yScale, fineCos, fineSin, slice);
+
+				// Mild spatial continuity prior when already anchored (prevents flip-flopping in symmetric corridors)
+				float contBonus = 0f;
+				if (hasExistingAnchor)
+				{
+					float d2 = (rx - predGx) * (rx - predGx) + (ry - predGy) * (ry - predGy);
+					if (d2 <= 144f) contBonus = 0.045f * MathF.Exp(-d2 / (2f * 6f * 6f));
+				}
+
+				float scalePrior = -0.025f * MathF.Abs(MathF.Log(scale / baseScale));
+				float combined = pk.Sc + trailAdj + iconBonus + contBonus + scalePrior;
+
+				if (combined > bestCombinedScore)
+				{
+					bestCombinedScore = combined;
+					bestGx = rx;
+					bestGy = ry;
+					bestScale = scale;
+					bestPsr = psr;
+					bestTier = 3;
+					bestConf = ComputeConf(MathF.Max(pk.Sc, combined), psr);
+				}
+			}
+		}
+
+		return bestCombinedScore >= 0.14f;
+	}
+
+	private static float EvaluateMosaicTrailContainment(
+		IReadOnlyList<(float Wx, float Wy)> mosaicWorldTrail,
+		float curWorldX, float curWorldY, float screenPxPerCanvasCell,
+		float candGx, float candGy, float gridPerScreenPx,
+		float yScale, float fineCos, float fineSin,
+		OrientedTemplateSlice slice)
+	{
+		if (mosaicWorldTrail.Count == 0) return 1f;
+		int n = slice.GridSize;
+		int step = Math.Max(1, mosaicWorldTrail.Count / 36);
+		int total = 0, inside = 0;
+		for (int i = 0; i < mosaicWorldTrail.Count; i += step)
+		{
+			var pt = mosaicWorldTrail[i];
+			ScreenDeltaToSliceGridDelta(
+				(pt.Wx - curWorldX) * screenPxPerCanvasCell,
+				(pt.Wy - curWorldY) * screenPxPerCanvasCell,
+				gridPerScreenPx, yScale, fineCos, fineSin,
+				out float dGx, out float dGy);
+			int gx = (int)MathF.Round(candGx + dGx);
+			int gy = (int)MathF.Round(candGy + dGy);
+			total++;
+			if ((uint)gx < (uint)n && (uint)gy < (uint)n && slice.DilatedWalkableMask[gy * n + gx] != 0)
+			{
+				inside++;
+			}
+		}
+		return total > 0 ? (float)inside / total : 1f;
+	}
+
+	private static float EvaluateMosaicIconBonus(
+		ExtractedWireframe stitchedWf,
+		float playerScreenX, float playerScreenY,
+		float candGx, float candGy, float gridPerScreenPx,
+		float yScale, float fineCos, float fineSin,
+		OrientedTemplateSlice slice)
+	{
+		if (stitchedWf.Icons.Count == 0 || slice.Markers.Count == 0) return 0f;
+		float bonus = 0f;
+		foreach (var ic in stitchedWf.Icons)
+		{
+			ScreenDeltaToSliceGridDelta(
+				ic.ScreenX - playerScreenX,
+				ic.ScreenY - playerScreenY,
+				gridPerScreenPx, yScale, fineCos, fineSin,
+				out float dGx, out float dGy);
+			float igx = candGx + dGx;
+			float igy = candGy + dGy;
+			float bestD2 = float.MaxValue;
+			for (int m = 0; m < slice.Markers.Count; m++)
+			{
+				if (!Compatible(ic.Kind, slice.Markers[m])) continue;
+				float dx = slice.Markers[m].GridX - igx;
+				float dy = slice.Markers[m].GridY - igy;
+				float d2 = dx * dx + dy * dy;
+				if (d2 < bestD2) bestD2 = d2;
+			}
+			if (bestD2 <= 72.25f) // <= 8.5 grid cells
+			{
+				bonus += (ic.Kind == DetectedIconKind.Entrance ? 0.14f : 0.09f) * (1f - MathF.Sqrt(bestD2) / 10f);
+			}
+		}
+		return MathF.Min(0.32f, bonus);
+	}
+
+	private static float ComputeFineRotationRad(MapOrientation locked, MapOrientation sliceOrient)
+	{
+		double diffDeg = ((locked.RotationDegrees - sliceOrient.RotationDegrees + 540.0) % 360.0) - 180.0;
+		return (float)(-diffDeg * Math.PI / 180.0);
+	}
+
+	private static void ScreenDeltaToSliceGridDelta(
+		float dxScreen, float dyScreen, float gridPerScreenPx,
+		float yScale, float fineCos, float fineSin,
+		out float dGx, out float dGy)
+	{
+		float sy = dyScreen * yScale;
+		float rx = dxScreen * fineCos - sy * fineSin;
+		float ry = dxScreen * fineSin + sy * fineCos;
+		dGx = rx * gridPerScreenPx;
+		dGy = ry * gridPerScreenPx;
+	}
+
+	private static void TransformDoubleAngle(
+		float u, float v, float yScale, float rot2Cos, float rot2Sin,
+		out float outU, out float outV)
+	{
+		MapOrientationMatcher.UnsquashDoubleAngle(u, v, yScale, out float uu, out float uv);
+		outU = uu * rot2Cos - uv * rot2Sin;
+		outV = uu * rot2Sin + uv * rot2Cos;
 	}
 
 	public PlayerLocationSnapshot? GetCurrentSnapshot()
@@ -226,6 +902,7 @@ internal sealed class PlayerPositionTracker
 		Stopwatch sw = Stopwatch.StartNew();
 		OrientedTemplateSlice slice = FindSlice(template, lockedOrientation);
 		float yScale = applyIsoUnsquash ? MapOrientationMatcher.InvIsoSquashY : 1f;
+		float fineRotRad = ComputeFineRotationRad(lockedOrientation, slice.Orientation);
 
 		lock (_sync)
 		{
@@ -238,9 +915,9 @@ internal sealed class PlayerPositionTracker
 				_trail.Clear();
 				_isMoving = false;
 				_stillTicks = 0;
-				_pendingJumpHits = 0;
 				_pendingIconHits = 0;
 				_pendingInitHits = 0;
+				ResetMosaicAnchorLocked();
 				ClearOdometryLocked();
 			}
 		}
@@ -256,16 +933,16 @@ internal sealed class PlayerPositionTracker
 		if (cornerClearlyActive)
 		{
 			iconOk = TryLocalizeByIconsVerified(bundle.Corner, template, slice, frameW, frameH, calibratedCornerScale,
-				out iconGx, out iconGy, out iconScale, out iconConf);
+				out iconGx, out iconGy, out iconScale, out iconConf, yScale, fineRotRad);
 		}
 		else
 		{
 			iconOk = TryLocalizeByIconsVerified(bundle.CenterTab, template, slice, frameW, frameH, calibratedTabScale,
-				out iconGx, out iconGy, out iconScale, out iconConf);
+				out iconGx, out iconGy, out iconScale, out iconConf, yScale, fineRotRad);
 			if (!iconOk)
 			{
 				iconOk = TryLocalizeByIconsVerified(bundle.WideTab, template, slice, frameW, frameH, calibratedTabScale,
-					out iconGx, out iconGy, out iconScale, out iconConf);
+					out iconGx, out iconGy, out iconScale, out iconConf, yScale, fineRotRad);
 			}
 		}
 
@@ -314,10 +991,10 @@ internal sealed class PlayerPositionTracker
 		}
 
 		SourceEval? tabEval = tabWf != null
-			? EvaluateSource(tabWf, frameW, frameH, template, slice, calibratedTabScale, hasPrev, wasMoving, prevGx, prevGy, lastSrc, yScale)
+			? EvaluateSource(tabWf, frameW, frameH, template, slice, calibratedTabScale, hasPrev, wasMoving, prevGx, prevGy, lastSrc, yScale, fineRotRad)
 			: null;
 		SourceEval? cornerEval = cornerWf != null
-			? EvaluateSource(cornerWf, frameW, frameH, template, slice, calibratedCornerScale, hasPrev, wasMoving, prevGx, prevGy, lastSrc, yScale)
+			? EvaluateSource(cornerWf, frameW, frameH, template, slice, calibratedCornerScale, hasPrev, wasMoving, prevGx, prevGy, lastSrc, yScale, fineRotRad)
 			: null;
 
 		SourceEval? chosen = PickBestSourceEval(tabEval, cornerEval, lastSrc);
@@ -391,7 +1068,7 @@ internal sealed class PlayerPositionTracker
 			ExtractedWireframe fpWf = cornerClearlyActive ? bundle.Corner : bundle.WideTab;
 			float? fpCal = cornerClearlyActive ? calibratedCornerScale : calibratedTabScale;
 			if (TryLocalizeByEntranceFootprint(fpWf, template, slice, frameW, frameH, fpCal,
-				    out float entGx, out float entGy, out float entScale, out int entConf))
+				    out float entGx, out float entGy, out float entScale, out int entConf, yScale, fineRotRad))
 			{
 				LearnSourceScale(fpWf.Source, entScale, strongPeak: false);
 				var entSnap = CommitInitialPosition(template, slice, entGx, entGy, entConf, fpWf.Source, sw.ElapsedMilliseconds);
@@ -527,7 +1204,6 @@ internal sealed class PlayerPositionTracker
 		PlayerLocationSnapshot committed;
 		lock (_sync)
 		{
-			_pendingJumpHits = 0;
 			_isMoving = true;
 			_stillTicks = 0;
 			_smoothGridX = finalGx;
@@ -537,6 +1213,7 @@ internal sealed class PlayerPositionTracker
 			_lastSvgY = svgPt.Y;
 			_lastConfidence = finalConf;
 			_lastSource = ev.Wf.Source;
+			_lastSourceLabel = ev.Wf.Source == MapCaptureSource.TabOverlay ? "Tab" : "小地图";
 			_lastUpdateUtc = DateTime.UtcNow;
 			AppendTrailLocked(svgPt, template.SvgUnitsPerGridPixel);
 			committed = BuildSnapshotLocked(sw.ElapsedMilliseconds);
@@ -563,11 +1240,14 @@ internal sealed class PlayerPositionTracker
 		float prevGx,
 		float prevGy,
 		MapCaptureSource lastSrc,
-		float yScale = 1f)
+		float yScale = 1f,
+		float fineRotRad = 0f)
 	{
 		float[] scales = BuildTrackingScales(wf.Source, calibratedScale, hasPrev, out float lockedScale);
 		float heightNorm = 1080f / Math.Max(480, frameH);
 		float gridPerScreenPx = (lockedScale * heightNorm) / template.SvgUnitsPerGridPixel;
+		float fineCos = MathF.Cos(fineRotRad);
+		float fineSin = MathF.Sin(fineRotRad);
 
 		// 1. Visual Odometry against stored Keyframe AND previous frame (read-only!)
 		BuildOdometrySpectrum(wf, frameW, frameH, out float[]? curRe, out float[]? curIm, out float curPxPerCell, out float curEnergy);
@@ -608,8 +1288,9 @@ internal sealed class PlayerPositionTracker
 			}
 			else if (keyMoveDist <= 165f)
 			{
-				predGx = anchorGx + keyMoveX * gridPerScreenPx;
-				predGy = anchorGy + keyMoveY * yScale * gridPerScreenPx;
+				ScreenDeltaToSliceGridDelta(keyMoveX, keyMoveY, gridPerScreenPx, yScale, fineCos, fineSin, out float dGx, out float dGy);
+				predGx = anchorGx + dGx;
+				predGy = anchorGy + dGy;
 				ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref predGx, ref predGy, maxRadius: 4);
 			}
 		}
@@ -625,8 +1306,9 @@ internal sealed class PlayerPositionTracker
 			}
 			else if (prevMoveDist >= 3.0f && prevMoveDist <= 155f)
 			{
-				predGx = prevGx + prevMoveX * gridPerScreenPx;
-				predGy = prevGy + prevMoveY * yScale * gridPerScreenPx;
+				ScreenDeltaToSliceGridDelta(prevMoveX, prevMoveY, gridPerScreenPx, yScale, fineCos, fineSin, out float dGx, out float dGy);
+				predGx = prevGx + dGx;
+				predGy = prevGy + dGy;
 				ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref predGx, ref predGy, maxRadius: 4);
 				usedPrevOdomFallback = true;
 			}
@@ -650,7 +1332,7 @@ internal sealed class PlayerPositionTracker
 			hasPrev, predGx, predGy,
 			out float localGx, out float localGy, out float localScore, out float localPsr,
 			out float globalGx, out float globalGy, out float globalScore, out float globalPsr,
-			out float matchedScale);
+			out float matchedScale, yScale, fineRotRad);
 
 		float tplMetric = 0f;
 		if (matched)
@@ -1002,7 +1684,9 @@ internal sealed class PlayerPositionTracker
 		out float globalBestGy,
 		out float globalBestScore,
 		out float globalPsr,
-		out float matchedScale)
+		out float matchedScale,
+		float yScale = 1f,
+		float fineRotRad = 0f)
 	{
 		localBestGx = predGx; localBestGy = predGy;
 		localBestScore = float.NegativeInfinity; localPsr = 0f;
@@ -1040,7 +1724,7 @@ internal sealed class PlayerPositionTracker
 				wf, playerScreenX, playerScreenY, n, gridPerScreenPx,
 				out float[] obsEdgeRe, out float[] obsEdgeIm,
 				out float[] obsOrientRe, out float[] obsOrientIm,
-				out float posEnergy, out float span))
+				out float posEnergy, out float span, yScale, fineRotRad))
 			{
 				continue;
 			}
@@ -1168,7 +1852,9 @@ internal sealed class PlayerPositionTracker
 		int n, float gridPerScreenPx,
 		out float[] edgeSpecRe, out float[] edgeSpecIm,
 		out float[] orientSpecRe, out float[] orientSpecIm,
-		out float posEnergy, out float obsGridSpan)
+		out float posEnergy, out float obsGridSpan,
+		float yScale = 1f,
+		float fineRotRad = 0f)
 	{
 		int total = n * n;
 		float[] obsEdge = new float[total];
@@ -1179,12 +1865,16 @@ internal sealed class PlayerPositionTracker
 
 		int halfN = n / 2;
 		int minGx = n, maxGx = 0, minGy = n, maxGy = 0, count = 0;
+		float fineCos = MathF.Cos(fineRotRad);
+		float fineSin = MathF.Sin(fineRotRad);
+		float rot2Cos = MathF.Cos(2f * fineRotRad);
+		float rot2Sin = MathF.Sin(2f * fineRotRad);
+		bool hasTransform = MathF.Abs(yScale - 1f) > 1e-3f || MathF.Abs(fineRotRad) > 1e-4f;
 
 		for (int y = 0; y < wf.Height; y++)
 		{
 			float sy = wf.Roi.Y + y * wf.SourcePixelsPerCell;
-			int gy = (int)MathF.Round((sy - playerScreenY) * gridPerScreenPx + halfN);
-			if (gy < 2 || gy >= n - 2) continue;
+			float dyScr = sy - playerScreenY;
 
 			int row = y * wf.Width;
 			for (int x = 0; x < wf.Width; x++)
@@ -1193,13 +1883,34 @@ internal sealed class PlayerPositionTracker
 				if (e <= 0f) continue;
 
 				float sx = wf.Roi.X + x * wf.SourcePixelsPerCell;
-				int gx = (int)MathF.Round((sx - playerScreenX) * gridPerScreenPx + halfN);
-				if (gx < 2 || gx >= n - 2) continue;
+				float dxScr = sx - playerScreenX;
+				int gx, gy;
+				if (hasTransform)
+				{
+					ScreenDeltaToSliceGridDelta(dxScr, dyScr, gridPerScreenPx, yScale, fineCos, fineSin, out float dGx, out float dGy);
+					gx = (int)MathF.Round(dGx + halfN);
+					gy = (int)MathF.Round(dGy + halfN);
+				}
+				else
+				{
+					gx = (int)MathF.Round(dxScr * gridPerScreenPx + halfN);
+					gy = (int)MathF.Round(dyScr * gridPerScreenPx + halfN);
+				}
+				if (gx < 2 || gx >= n - 2 || gy < 2 || gy >= n - 2) continue;
 
 				int gIdx = gy * n + gx;
 				weightAcc[gIdx] += e;
-				obsU[gIdx] += wf.OrientU[row + x];
-				obsV[gIdx] += wf.OrientV[row + x];
+				if (hasTransform)
+				{
+					TransformDoubleAngle(wf.OrientU[row + x], wf.OrientV[row + x], yScale, rot2Cos, rot2Sin, out float tu, out float tv);
+					obsU[gIdx] += tu;
+					obsV[gIdx] += tv;
+				}
+				else
+				{
+					obsU[gIdx] += wf.OrientU[row + x];
+					obsV[gIdx] += wf.OrientV[row + x];
+				}
 				hasPos[gIdx] = 1;
 
 				if (gx < minGx) minGx = gx;
@@ -1281,13 +1992,17 @@ internal sealed class PlayerPositionTracker
 		OrientedTemplateSlice slice,
 		int frameW, int frameH,
 		float? calibratedTabScale,
-		out float playerGx, out float playerGy, out float matchedScale, out int confidence)
+		out float playerGx, out float playerGy, out float matchedScale, out int confidence,
+		float yScale = 1f,
+		float fineRotRad = 0f)
 	{
 		playerGx = 0; playerGy = 0; matchedScale = 1.08f; confidence = 0;
 		if (wf.Icons.Count < 2 || slice.Markers.Count < 2) return false;
 		if (!wf.Icons.Any(i => i.Kind == DetectedIconKind.Entrance)) return false;
 
 		float heightNorm = 1080f / Math.Max(480, frameH);
+		float fineCos = MathF.Cos(fineRotRad);
+		float fineSin = MathF.Sin(fineRotRad);
 		float playerScreenX = wf.Source == MapCaptureSource.CornerMinimap
 			? wf.Roi.X + wf.Roi.Width * 0.50f
 			: frameW * 0.50f;
@@ -1307,8 +2022,7 @@ internal sealed class PlayerPositionTracker
 			for (int j = i + 1; j < wf.Icons.Count; j++)
 			{
 				var icB = wf.Icons[j];
-				float dxObs = icB.ScreenX - icA.ScreenX;
-				float dyObs = icB.ScreenY - icA.ScreenY;
+				ScreenDeltaToSliceGridDelta(icB.ScreenX - icA.ScreenX, icB.ScreenY - icA.ScreenY, 1f, yScale, fineCos, fineSin, out float dxObs, out float dyObs);
 				float distObs = MathF.Sqrt(dxObs * dxObs + dyObs * dyObs);
 				if (distObs < 22f || distObs > 420f) continue;
 				float angObs = MathF.Atan2(dyObs, dxObs);
@@ -1348,8 +2062,9 @@ internal sealed class PlayerPositionTracker
 
 						foreach (var ic in wf.Icons)
 						{
-							float gx = mA.GridX + (ic.ScreenX - icA.ScreenX) * gridPerPx;
-							float gy = mA.GridY + (ic.ScreenY - icA.ScreenY) * gridPerPx;
+							ScreenDeltaToSliceGridDelta(ic.ScreenX - icA.ScreenX, ic.ScreenY - icA.ScreenY, gridPerPx, yScale, fineCos, fineSin, out float dGx, out float dGy);
+							float gx = mA.GridX + dGx;
+							float gy = mA.GridY + dGy;
 							int bestMk = -1; float bestD = float.MaxValue;
 							for (int mk = 0; mk < slice.Markers.Count; mk++)
 							{
@@ -1370,15 +2085,16 @@ internal sealed class PlayerPositionTracker
 
 						// MANDATORY LOCAL WALL CHECK: eliminates fake orange fire + blue ice matches on snowy/combat maps!
 						VerifyLocalWalls(localWalls, slice, icA.ScreenX, icA.ScreenY, mA.GridX, mA.GridY, gridPerPx,
-							out float wallEdgeOv, out float wallOrientOv, out int wallSamples);
+							out float wallEdgeOv, out float wallOrientOv, out int wallSamples, yScale, fineRotRad);
 
 						bool wallVerified = matchedKinds.Count >= 3
 							? (wallSamples < 14 || wallEdgeOv >= 0.28f)
 							: (wallSamples >= 18 && wallOrientOv >= 0.30f && wallEdgeOv >= 0.38f);
 						if (!wallVerified) continue;
 
-						float candPx = mA.GridX + (playerScreenX - icA.ScreenX) * gridPerPx;
-						float candPy = mA.GridY + (playerScreenY - icA.ScreenY) * gridPerPx;
+						ScreenDeltaToSliceGridDelta(playerScreenX - icA.ScreenX, playerScreenY - icA.ScreenY, gridPerPx, yScale, fineCos, fineSin, out float pDGx, out float pDGy);
+						float candPx = mA.GridX + pDGx;
+						float candPy = mA.GridY + pDGy;
 						if (candPx < 4 || candPx >= slice.GridSize - 4 || candPy < 4 || candPy >= slice.GridSize - 4) continue;
 
 						float sc = fitSum + MathF.Cos(angDiff * 2f) * 0.35f + (matchedKinds.Count >= 3 ? 0.8f : 0f) +
@@ -1416,7 +2132,9 @@ internal sealed class PlayerPositionTracker
 		OrientedTemplateSlice slice,
 		int frameW, int frameH,
 		float? calibratedTabScale,
-		out float playerGx, out float playerGy, out float matchedScale, out int confidence)
+		out float playerGx, out float playerGy, out float matchedScale, out int confidence,
+		float yScale = 1f,
+		float fineRotRad = 0f)
 	{
 		playerGx = 0; playerGy = 0; matchedScale = calibratedTabScale ?? 1.18f; confidence = 0;
 		if (wf.ActiveEdgePixels < 120) return false;
@@ -1440,6 +2158,8 @@ internal sealed class PlayerPositionTracker
 		if (samples.Count < 45) return false;
 
 		float heightNorm = 1080f / Math.Max(480, frameH);
+		float fineCos = MathF.Cos(fineRotRad);
+		float fineSin = MathF.Sin(fineRotRad);
 		float playerScreenX = wf.Source == MapCaptureSource.CornerMinimap
 			? wf.Roi.X + wf.Roi.Width * 0.50f
 			: frameW * 0.50f;
@@ -1459,8 +2179,9 @@ internal sealed class PlayerPositionTracker
 				foreach (float sc in scales)
 				{
 					float gridPerPx = (sc * heightNorm) / template.SvgUnitsPerGridPixel;
-					float rawPx = mEnt.GridX + (playerScreenX - icEnt.ScreenX) * gridPerPx;
-					float rawPy = mEnt.GridY + (playerScreenY - icEnt.ScreenY) * gridPerPx;
+					ScreenDeltaToSliceGridDelta(playerScreenX - icEnt.ScreenX, playerScreenY - icEnt.ScreenY, gridPerPx, yScale, fineCos, fineSin, out float pDGx, out float pDGy);
+					float rawPx = mEnt.GridX + pDGx;
+					float rawPy = mEnt.GridY + pDGy;
 					int pxI = (int)MathF.Round(rawPx), pyI = (int)MathF.Round(rawPy);
 					if ((uint)pxI >= (uint)n || (uint)pyI >= (uint)n) continue;
 					if (slice.DilatedWalkableMask[pyI * n + pxI] == 0) continue;
@@ -1470,8 +2191,9 @@ internal sealed class PlayerPositionTracker
 					{
 						var (sx, sy, e) = samples[k];
 						sumW += e;
-						int gx = (int)MathF.Round(mEnt.GridX + (sx - icEnt.ScreenX) * gridPerPx);
-						int gy = (int)MathF.Round(mEnt.GridY + (sy - icEnt.ScreenY) * gridPerPx);
+						ScreenDeltaToSliceGridDelta(sx - icEnt.ScreenX, sy - icEnt.ScreenY, gridPerPx, yScale, fineCos, fineSin, out float sDGx, out float sDGy);
+						int gx = (int)MathF.Round(mEnt.GridX + sDGx);
+						int gy = (int)MathF.Round(mEnt.GridY + sDGy);
 						if ((uint)gx < (uint)n && (uint)gy < (uint)n)
 						{
 							int ti = gy * n + gx;
@@ -1537,21 +2259,45 @@ internal sealed class PlayerPositionTracker
 	private static void VerifyLocalWalls(
 		List<LocalWallSample> walls, OrientedTemplateSlice slice,
 		float anchorSx, float anchorSy, float anchorGx, float anchorGy, float gridPerPx,
-		out float edgeOv, out float orientOv, out int validCount)
+		out float edgeOv, out float orientOv, out int validCount,
+		float yScale = 1f, float fineRotRad = 0f)
 	{
 		int n = slice.GridSize;
 		float sumW = 0f, sumE = 0f, sumO = 0f;
+		float fineCos = MathF.Cos(fineRotRad);
+		float fineSin = MathF.Sin(fineRotRad);
+		float rot2Cos = MathF.Cos(2f * fineRotRad);
+		float rot2Sin = MathF.Sin(2f * fineRotRad);
+		bool hasTransform = MathF.Abs(yScale - 1f) > 1e-3f || MathF.Abs(fineRotRad) > 1e-4f;
 		validCount = 0;
 		for (int i = 0; i < walls.Count; i++)
 		{
 			var ws = walls[i];
-			int gx = (int)MathF.Round(anchorGx + (ws.ScreenX - anchorSx) * gridPerPx);
-			int gy = (int)MathF.Round(anchorGy + (ws.ScreenY - anchorSy) * gridPerPx);
+			int gx, gy;
+			if (hasTransform)
+			{
+				ScreenDeltaToSliceGridDelta(ws.ScreenX - anchorSx, ws.ScreenY - anchorSy, gridPerPx, yScale, fineCos, fineSin, out float dGx, out float dGy);
+				gx = (int)MathF.Round(anchorGx + dGx);
+				gy = (int)MathF.Round(anchorGy + dGy);
+			}
+			else
+			{
+				gx = (int)MathF.Round(anchorGx + (ws.ScreenX - anchorSx) * gridPerPx);
+				gy = (int)MathF.Round(anchorGy + (ws.ScreenY - anchorSy) * gridPerPx);
+			}
 			if ((uint)gx >= (uint)n || (uint)gy >= (uint)n) continue;
 			int idx = gy * n + gx;
 			sumW += ws.Edge;
 			sumE += ws.Edge * slice.BlurredEdge[idx];
-			sumO += ws.U * slice.ChamferU[idx] + ws.V * slice.ChamferV[idx];
+			if (hasTransform)
+			{
+				TransformDoubleAngle(ws.U, ws.V, yScale, rot2Cos, rot2Sin, out float tu, out float tv);
+				sumO += tu * slice.ChamferU[idx] + tv * slice.ChamferV[idx];
+			}
+			else
+			{
+				sumO += ws.U * slice.ChamferU[idx] + ws.V * slice.ChamferV[idx];
+			}
 			validCount++;
 		}
 		edgeOv = sumW > 1e-4f ? sumE / sumW : 0f;
@@ -1564,7 +2310,6 @@ internal sealed class PlayerPositionTracker
 	{
 		lock (_sync)
 		{
-			_pendingJumpHits = 0;
 			if (!_hasPosition)
 			{
 				_activeTabScale = iconScale;
@@ -1679,6 +2424,7 @@ internal sealed class PlayerPositionTracker
 		GridY = _smoothGridY,
 		ConfidencePercent = _lastConfidence,
 		Source = _lastSource,
+		SourceLabel = _lastSourceLabel,
 		UpdatedAtUtc = _lastUpdateUtc,
 		Trail = new List<SvgPoint>(_trail),
 		ElapsedMs = elapsedMs,
