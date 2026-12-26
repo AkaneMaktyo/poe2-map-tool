@@ -71,9 +71,9 @@ internal static class MapOrientationMatcher
 	public const float PoE2IsoSquashY = 0.78f;
 	public const float InvIsoSquashY = 1f / PoE2IsoSquashY;
 
-	// Fine 1.15x geometric ladder covering full PoE2 zoom & 1080p/1440p/4K range (starting at 0.58 prevents tiny-scale noise collapse)
-	private static readonly float[] DefaultTabScales = { 0.58f, 0.67f, 0.78f, 0.90f, 1.04f, 1.20f, 1.38f, 1.60f, 1.85f, 2.12f };
-	private static readonly float[] DefaultCornerScales = { 0.62f, 0.72f, 0.84f, 0.98f, 1.14f, 1.32f, 1.54f, 1.80f, 2.10f };
+	// Fine 1.16x geometric ladder covering full PoE2 zoom & 1080p/1440p/4K + large Act 2/3 maps
+	private static readonly float[] DefaultTabScales = { 0.62f, 0.72f, 0.84f, 0.98f, 1.14f, 1.32f, 1.54f, 1.80f, 2.10f, 2.45f };
+	private static readonly float[] DefaultCornerScales = { 0.74f, 0.86f, 1.00f, 1.16f, 1.35f, 1.57f, 1.82f, 2.12f, 2.46f };
 
 	/// <summary>
 	/// Extracts CenterTab, WideTab, and CornerMinimap, evaluates Icon-Constellation + Local Wall Verification first
@@ -145,7 +145,7 @@ internal static class MapOrientationMatcher
 		    (!cornerHasMap || bestTab.ActiveEdgePixels >= 180 || bestTab.Best.NearEntrance))
 		{
 			ExtractedWireframe tabWf = bundle.WideTab.ActiveEdgePixels >= 75 ? bundle.WideTab : bundle.CenterTab;
-			if (options.ApplyIsometricUnsquash && tabWf.ActiveEdgePixels >= 80)
+			if (options.ApplyIsometricUnsquash && !options.Isometric45Only && tabWf.ActiveEdgePixels >= 80)
 			{
 				bestTab = RefineFineRotation(bestTab, tabWf, template, options, sw);
 			}
@@ -191,7 +191,7 @@ internal static class MapOrientationMatcher
 
 		if (chosen != null)
 		{
-			if (options.ApplyIsometricUnsquash && chosen.Status != AlignMatchStatus.NoMapDetected && chosenWf.ActiveEdgePixels >= 80)
+			if (options.ApplyIsometricUnsquash && !options.Isometric45Only && chosen.Status != AlignMatchStatus.NoMapDetected && chosenWf.ActiveEdgePixels >= 80)
 			{
 				chosen = RefineFineRotation(chosen, chosenWf, template, options, sw);
 			}
@@ -239,7 +239,7 @@ internal static class MapOrientationMatcher
 			: null;
 
 		AlignmentResult? best = PickBestResult(bestIcon, wallRes);
-		if (best != null && options.ApplyIsometricUnsquash && best.Status != AlignMatchStatus.NoMapDetected && wf.ActiveEdgePixels >= 80)
+		if (best != null && options.ApplyIsometricUnsquash && !options.Isometric45Only && best.Status != AlignMatchStatus.NoMapDetected && wf.ActiveEdgePixels >= 80)
 		{
 			best = RefineFineRotation(best, wf, template, options, sw);
 		}
@@ -1172,7 +1172,8 @@ internal static class MapOrientationMatcher
 				continue;
 			}
 
-			float minSpan = wf.Source == MapCaptureSource.CornerMinimap ? 10f : 14f;
+			float gScale = n / 128f;
+			float minSpan = (wf.Source == MapCaptureSource.CornerMinimap ? 10f : 14f) * gScale;
 			if (obsGridSpan < minSpan || obsGridSpan > n * 0.94f || posEnergy < 10f)
 			{
 				continue;
@@ -1349,14 +1350,15 @@ internal static class MapOrientationMatcher
 			}
 		}
 
-		int pad = 7;
+		int gScale = Math.Max(1, n / 128);
+		int pad = 7 * gScale;
 		int bx0 = Math.Max(2, minGx - pad);
 		int bx1 = Math.Min(n - 3, maxGx + pad);
 		int by0 = Math.Max(2, minGy - pad);
 		int by1 = Math.Min(n - 3, maxGy + pad);
 
-		byte[] near2 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 2);
-		byte[] near6 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 6);
+		byte[] near2 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 2 * gScale);
+		byte[] near6 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 6 * gScale);
 		int haloCount = 0;
 		for (int y = by0; y <= by1; y++)
 		{
@@ -1474,12 +1476,13 @@ internal static class MapOrientationMatcher
 	private static bool IsWalkableNear(byte[] mask, int n, int x, int y)
 	{
 		if (mask[y * n + x] != 0) return true;
-		for (int dy = -2; dy <= 2; dy++)
+		int rad = Math.Max(2, (n / 128) * 2);
+		for (int dy = -rad; dy <= rad; dy++)
 		{
 			int ny = y + dy;
 			if ((uint)ny >= (uint)n) continue;
 			int row = ny * n;
-			for (int dx = -2; dx <= 2; dx++)
+			for (int dx = -rad; dx <= rad; dx++)
 			{
 				int nx = x + dx;
 				if ((uint)nx < (uint)n && mask[row + nx] != 0) return true;

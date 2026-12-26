@@ -361,7 +361,7 @@ internal sealed class PlayerPositionTracker
 							_mosaicAnchorWy = mosaicWorldY;
 							_mosaicAnchorGx = candGx;
 							_mosaicAnchorGy = candGy;
-							_mosaicAnchorScale = Math.Clamp(candScale, 0.65f, 2.05f);
+							_mosaicAnchorScale = Math.Clamp(candScale, 0.65f, 2.50f);
 							_mosaicAnchorConf = candConf;
 							_pendingMosaicGlobHits = 0;
 							if (candTier <= 2 || candPsr >= 2.6f)
@@ -373,8 +373,10 @@ internal sealed class PlayerPositionTracker
 						}
 						else
 						{
+							float gridScale = slice.GridSize / 128f;
+							float localErrLim = 10.5f * gridScale;
 							float errDist = MathF.Sqrt((candGx - predGx) * (candGx - predGx) + (candGy - predGy) * (candGy - predGy));
-							if (errDist <= 10.5f && (candTier <= 2 || (candPsr >= 2.05f && candScore >= 0.28f)))
+							if (errDist <= localErrLim && (candTier <= 2 || (candPsr >= 2.05f && candScore >= 0.28f)))
 							{
 								// Smooth local drift & scale correction (zero visible jump!)
 								float alpha = candTier == 1 ? 0.62f : (candTier == 2 ? 0.48f : 0.30f);
@@ -384,7 +386,7 @@ internal sealed class PlayerPositionTracker
 								_mosaicAnchorWy = mosaicWorldY;
 								_mosaicAnchorGx = blendedGx;
 								_mosaicAnchorGy = blendedGy;
-								_mosaicAnchorScale = Math.Clamp(_mosaicAnchorScale * 0.76f + candScale * 0.24f, 0.65f, 2.05f);
+								_mosaicAnchorScale = Math.Clamp(_mosaicAnchorScale * 0.76f + candScale * 0.24f, 0.65f, 2.50f);
 								_mosaicAnchorConf = Math.Max(candConf, (int)(_mosaicAnchorConf * 0.5f + candConf * 0.5f));
 								_pendingMosaicGlobHits = 0;
 								if (candTier <= 2 || candPsr >= 2.6f)
@@ -394,7 +396,7 @@ internal sealed class PlayerPositionTracker
 								}
 								regSourceLabel = candTier <= 2 ? "拼图+图标" : "拼图联动";
 							}
-							else if (errDist > 10.5f)
+							else if (errDist > localErrLim)
 							{
 								// Global re-anchor when the growing full stitched map unambiguously proves a better location!
 								bool strongGlobal =
@@ -412,7 +414,8 @@ internal sealed class PlayerPositionTracker
 									{
 										float pdx = candGx - _pendingMosaicGlobGx;
 										float pdy = candGy - _pendingMosaicGlobGy;
-										if (_pendingMosaicGlobHits > 0 && pdx * pdx + pdy * pdy <= 64f)
+										float agreeRadSq = (8f * gridScale) * (8f * gridScale);
+										if (_pendingMosaicGlobHits > 0 && pdx * pdx + pdy * pdy <= agreeRadSq)
 										{
 											_pendingMosaicGlobHits++;
 											_pendingMosaicGlobGx = _pendingMosaicGlobGx * 0.5f + candGx * 0.5f;
@@ -433,7 +436,7 @@ internal sealed class PlayerPositionTracker
 										_mosaicAnchorWy = mosaicWorldY;
 										_mosaicAnchorGx = candGx;
 										_mosaicAnchorGy = candGy;
-										_mosaicAnchorScale = Math.Clamp(candScale, 0.65f, 2.05f);
+										_mosaicAnchorScale = Math.Clamp(candScale, 0.65f, 2.50f);
 										_mosaicAnchorConf = candConf;
 										_pendingMosaicGlobHits = 0;
 										regSourceLabel = candTier <= 2 ? "拼图+图标" : "拼图重锁";
@@ -472,9 +475,10 @@ internal sealed class PlayerPositionTracker
 		float dxScreen = (mosaicWorldX - anchorWx) * screenPxPerCanvasCell;
 		float dyScreen = (mosaicWorldY - anchorWy) * screenPxPerCanvasCell;
 		ScreenDeltaToSliceGridDelta(dxScreen, dyScreen, gridPerScreenPx, yScale, fineCos, fineSin, out float curDGx, out float curDGy);
+		int envRad = Math.Max(4, (slice.GridSize / 128) * 4);
 		float curGx = anchorGx + curDGx;
 		float curGy = anchorGy + curDGy;
-		ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref curGx, ref curGy, maxRadius: 4);
+		ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref curGx, ref curGy, maxRadius: envRad);
 
 		SvgPoint curSvg = SliceGridToSvg(template, slice.Orientation, curGx, curGy);
 
@@ -493,7 +497,7 @@ internal sealed class PlayerPositionTracker
 					out float tDGx, out float tDGy);
 				float tGx = anchorGx + tDGx;
 				float tGy = anchorGy + tDGy;
-				ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref tGx, ref tGy, maxRadius: 4);
+				ClampToDilatedEnvelope(slice.DilatedWalkableMask, slice.GridSize, ref tGx, ref tGy, maxRadius: envRad);
 				projectedTrail.Add(SliceGridToSvg(template, slice.Orientation, tGx, tGy));
 			}
 		}
@@ -587,14 +591,16 @@ internal sealed class PlayerPositionTracker
 		}
 
 		// Tier 3: Full-Mosaic Multi-Scale 2D FFT Top-5 Peak Search + Walked-Trail Containment + Icon Proximity Bonus!
-		float baseScale = preferredScale is >= 0.62f and <= 2.15f
+		float baseScale = preferredScale is >= 0.62f and <= 2.50f
 			? preferredScale.Value
 			: (_hasCornerScale ? _activeCornerScale : 1.22f);
 		float[] scales = (preferredScale.HasValue || _hasCornerScale)
-			? new[] { Math.Clamp(baseScale * 0.86f, 0.62f, 2.10f), Math.Clamp(baseScale * 0.94f, 0.62f, 2.10f), baseScale, Math.Clamp(baseScale * 1.07f, 0.62f, 2.10f), Math.Clamp(baseScale * 1.16f, 0.62f, 2.10f) }
-			: new[] { 0.78f, 0.92f, 1.08f, 1.24f, 1.42f, 1.64f, 1.88f };
+			? new[] { Math.Clamp(baseScale * 0.85f, 0.70f, 2.50f), Math.Clamp(baseScale * 0.93f, 0.70f, 2.50f), baseScale, Math.Clamp(baseScale * 1.08f, 0.70f, 2.50f), Math.Clamp(baseScale * 1.18f, 0.70f, 2.50f) }
+			: new[] { 0.78f, 0.92f, 1.08f, 1.26f, 1.48f, 1.72f, 2.02f, 2.36f };
 
 		int n = slice.GridSize;
+		int gScaleInt = Math.Max(1, n / 128);
+		float gridScale = n / 128f;
 		int total = n * n;
 		int halfN = n / 2;
 		float heightNorm = 1080f / Math.Max(480, frameH);
@@ -623,7 +629,7 @@ internal sealed class PlayerPositionTracker
 				continue;
 			}
 
-			if (span < 8f || span > n * 0.95f || posEnergy < 9f) continue;
+			if (span < 8f * gridScale || span > n * 0.95f || posEnergy < 9f) continue;
 
 			Fft2D.CrossCorrelateSpectral(slice.EdgeSpecRe, slice.EdgeSpecIm, obsEdgeRe, obsEdgeIm, edgeCorrRe, edgeCorrIm, n);
 			Fft2D.CrossCorrelateSpectral(slice.OrientSpecRe, slice.OrientSpecIm, obsOrientRe, obsOrientIm, orientCorrRe, orientCorrIm, n);
@@ -688,7 +694,8 @@ internal sealed class PlayerPositionTracker
 				}
 			}
 
-			// Extract Top-5 spatially distinct peaks (>= 10 grid cells apart)
+			// Extract Top-5 spatially distinct peaks (>= 10 * gScale grid cells apart)
+			int nmsSq = (10 * gScaleInt) * (10 * gScaleInt);
 			topPeaks.Clear();
 			for (int k = 0; k < 5; k++)
 			{
@@ -705,7 +712,7 @@ internal sealed class PlayerPositionTracker
 						for (int e = 0; e < topPeaks.Count; e++)
 						{
 							int dx = px - topPeaks[e].X, dy = py - topPeaks[e].Y;
-							if (dx * dx + dy * dy < 100) { nearExisting = true; break; }
+							if (dx * dx + dy * dy < nmsSq) { nearExisting = true; break; }
 						}
 						if (!nearExisting) { pkVal = v; pkX = px; pkY = py; }
 					}
@@ -734,7 +741,9 @@ internal sealed class PlayerPositionTracker
 				if (hasExistingAnchor)
 				{
 					float d2 = (rx - predGx) * (rx - predGx) + (ry - predGy) * (ry - predGy);
-					if (d2 <= 144f) contBonus = 0.045f * MathF.Exp(-d2 / (2f * 6f * 6f));
+					float contMaxSq = (12f * gridScale) * (12f * gridScale);
+					float contSig = 6f * gridScale;
+					if (d2 <= contMaxSq) contBonus = 0.045f * MathF.Exp(-d2 / (2f * contSig * contSig));
 				}
 
 				float scalePrior = -0.025f * MathF.Abs(MathF.Log(scale / baseScale));
@@ -794,6 +803,10 @@ internal sealed class PlayerPositionTracker
 		OrientedTemplateSlice slice)
 	{
 		if (stitchedWf.Icons.Count == 0 || slice.Markers.Count == 0) return 0f;
+		float gScale = slice.GridSize / 128f;
+		float maxIconD = 8.5f * gScale;
+		float maxIconD2 = maxIconD * maxIconD;
+		float normIconD = 10f * gScale;
 		float bonus = 0f;
 		foreach (var ic in stitchedWf.Icons)
 		{
@@ -813,9 +826,9 @@ internal sealed class PlayerPositionTracker
 				float d2 = dx * dx + dy * dy;
 				if (d2 < bestD2) bestD2 = d2;
 			}
-			if (bestD2 <= 72.25f) // <= 8.5 grid cells
+			if (bestD2 <= maxIconD2)
 			{
-				bonus += (ic.Kind == DetectedIconKind.Entrance ? 0.14f : 0.09f) * (1f - MathF.Sqrt(bestD2) / 10f);
+				bonus += (ic.Kind == DetectedIconKind.Entrance ? 0.14f : 0.09f) * (1f - MathF.Sqrt(bestD2) / normIconD);
 			}
 		}
 		return MathF.Min(0.32f, bonus);
@@ -1945,13 +1958,14 @@ internal sealed class PlayerPositionTracker
 			}
 		}
 
-		int pad = 6;
+		int gScale = Math.Max(1, n / 128);
+		int pad = 6 * gScale;
 		int bx0 = Math.Max(2, minGx - pad);
 		int bx1 = Math.Min(n - 3, maxGx + pad);
 		int by0 = Math.Max(2, minGy - pad);
 		int by1 = Math.Min(n - 3, maxGy + pad);
-		byte[] near2 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 2);
-		byte[] near6 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 6);
+		byte[] near2 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 2 * gScale);
+		byte[] near6 = DilateMask(hasPos, n, bx0, by0, bx1, by1, 6 * gScale);
 		int haloCount = 0;
 		for (int y = by0; y <= by1; y++)
 		{
@@ -2534,11 +2548,12 @@ internal sealed class PlayerPositionTracker
 	private static bool IsWalkableNear(byte[] mask, int n, int x, int y)
 	{
 		if (mask[y * n + x] != 0) return true;
-		for (int dy = -2; dy <= 2; dy++)
+		int rad = Math.Max(2, (n / 128) * 2);
+		for (int dy = -rad; dy <= rad; dy++)
 		{
 			int ny = y + dy; if ((uint)ny >= (uint)n) continue;
 			int row = ny * n;
-			for (int dx = -2; dx <= 2; dx++)
+			for (int dx = -rad; dx <= rad; dx++)
 			{
 				int nx = x + dx;
 				if ((uint)nx < (uint)n && mask[row + nx] != 0) return true;

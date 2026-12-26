@@ -38,6 +38,7 @@ internal sealed class AutoAlignController : IDisposable
 	private string? _lastMatchedSvgPath;
 	private MapOrientation? _lockedOrientation;
 	private int _lockedConfidence;
+	private int _lockedActivePixels;
 	private string? _lockedSeedKey;
 	private bool _userManualOverride;
 	private volatile bool _forceMosaicRelocalize;
@@ -128,6 +129,7 @@ internal sealed class AutoAlignController : IDisposable
 			_lastMatchedSvgPath = svgPath;
 			_lockedOrientation = null;
 			_lockedConfidence = 0;
+			_lockedActivePixels = 0;
 			_lockedSeedKey = null;
 			_userManualOverride = false;
 			_lastRefinePixels = 0;
@@ -199,11 +201,14 @@ internal sealed class AutoAlignController : IDisposable
 		}
 
 		// If returning to an already-solved exact instance seed (e.g. came back from town portal), restore orientation instantly
-		// and cleanly reset player tracker so we never display a stale dot from a previous visit!
+		// (only accept physically valid 45° isometric orientations, and keep _lockedConfidence=70 so a big mosaic can still refine it!)
 		string? seedKey = BuildSeedKey(ev.AreaCode, ev.Seed, svgPath);
-		if (seedKey != null && _seedOrientationCache.TryGetValue(seedKey, out MapOrientation cached))
+		if (seedKey != null && _seedOrientationCache.TryGetValue(seedKey, out MapOrientation cached) &&
+		    Math.Abs(((cached.SliderDegrees % 90) + 90) % 90 - 45) <= 2)
 		{
 			_lockedOrientation = cached;
+			_lockedConfidence = 70;
+			_lockedActivePixels = 800;
 			_playerTracker.Reset(svgPath, cached);
 			PlayerLocationUpdated?.Invoke(null);
 			var synthetic = new AlignmentResult
@@ -212,9 +217,9 @@ internal sealed class AutoAlignController : IDisposable
 				DetectedSource = MapCaptureSource.TabOverlay,
 				Best = new OrientationCandidate(cached, 1f, 1f, 1f, CalibratedTabScale ?? 1f, 0, 0, true, true),
 				RankedCandidates = new List<OrientationCandidate> { new(cached, 1f, 1f, 1f, 1f, 0, 0, true, true) },
-				ConfidencePercent = 99,
-				Margin = 1f,
-				ActiveEdgePixels = 0,
+				ConfidencePercent = 85,
+				Margin = 0.25f,
+				ActiveEdgePixels = 800,
 				ElapsedMs = 0,
 				Summary = $"同实例已恢复 {cached.DisplayLabel}",
 			};
@@ -336,9 +341,13 @@ internal sealed class AutoAlignController : IDisposable
 
 			if (strongLock)
 			{
-				if (seedKey != null) _seedOrientationCache[seedKey] = res.Best.Orientation;
+				if (seedKey != null && res.ConfidencePercent >= 80 && res.Margin >= 0.12f && (res.ActiveEdgePixels >= 1200 || res.Best.NearEntrance))
+				{
+					_seedOrientationCache[seedKey] = res.Best.Orientation;
+				}
 				_lockedOrientation = res.Best.Orientation;
 				_lockedConfidence = res.ConfidencePercent;
+				_lockedActivePixels = Math.Max(_lockedActivePixels, res.ActiveEdgePixels);
 				_lockedSeedKey = seedKey;
 				if (res.ConfidencePercent >= 80 && res.Margin >= 0.14f)
 				{
@@ -368,6 +377,8 @@ internal sealed class AutoAlignController : IDisposable
 				appliedOrient = res.Best.Orientation;
 				appliedConfidence = res.ConfidencePercent;
 				_lockedOrientation = res.Best.Orientation;
+				_lockedConfidence = res.ConfidencePercent;
+				_lockedActivePixels = res.ActiveEdgePixels;
 				OrientationReady?.Invoke(res.Best.Orientation, res, false);
 				if (res.ConfidencePercent >= 48)
 				{
@@ -510,11 +521,15 @@ internal sealed class AutoAlignController : IDisposable
 
 			_lockedOrientation = res.Best.Orientation;
 			_lockedConfidence = res.ConfidencePercent;
+			_lockedActivePixels = res.ActiveEdgePixels;
 			_lockedSeedKey = seedKey;
 
 			if (res.Status == AlignMatchStatus.Locked)
 			{
-				if (seedKey != null) _seedOrientationCache[seedKey] = res.Best.Orientation;
+				if (seedKey != null && res.ConfidencePercent >= 80 && res.Margin >= 0.12f && (res.ActiveEdgePixels >= 1200 || res.Best.NearEntrance))
+				{
+					_seedOrientationCache[seedKey] = res.Best.Orientation;
+				}
 				if (res.ConfidencePercent >= 80 && res.Margin >= 0.14f)
 				{
 					UpdateCalibratedScale(res.DetectedSource, res.Best.MatchedScale);
@@ -624,7 +639,8 @@ internal sealed class AutoAlignController : IDisposable
 					PreviousZoneName = previousZoneName,
 					CalibratedTabScale = CalibratedTabScale,
 					CalibratedCornerScale = CalibratedCornerScale,
-					Isometric45Only = false,
+					// PoE2's camera is strictly fixed at a 45° isometric projection relative to world-grid SVGs (±45°, ±135° x {Normal, FlipH})!
+					Isometric45Only = true,
 					ApplyIsometricUnsquash = true,
 					WalkedTrailScreenOffsets = trailOffsets,
 				};
@@ -645,7 +661,7 @@ internal sealed class AutoAlignController : IDisposable
 							PreviousZoneName = opts.PreviousZoneName,
 							CalibratedTabScale = opts.CalibratedTabScale,
 							CalibratedCornerScale = opts.CalibratedCornerScale,
-							Isometric45Only = false,
+							Isometric45Only = true,
 							ApplyIsometricUnsquash = true,
 							WalkedTrailScreenOffsets = _cornerAccumulator.GetRelativeTrailScreenOffsets(),
 						};
@@ -829,19 +845,21 @@ internal sealed class AutoAlignController : IDisposable
 						}
 					}
 
-					// 2. Progressive Milestone Orientation Refinement (never permanently stuck on a weak early spawn lock!)
+					// 2. Progressive Milestone Orientation Refinement (never permanently stuck on a weak early single-room lock!)
 					AlignmentResult? refined = null;
 					if (template != null && !_userManualOverride && AutoAlignEnabled &&
-					    (DateTime.UtcNow - _lastRefineUtc).TotalSeconds >= 4.0)
+					    (DateTime.UtcNow - _lastRefineUtc).TotalSeconds >= 3.5)
 					{
 						bool hitAreaMilestone =
 							(_lastRefinePixels < 450 && activePx >= 450) ||
 							(_lastRefinePixels < 1100 && activePx >= 1100) ||
 							(_lastRefinePixels < 2200 && activePx >= 2200) ||
-							(_lastRefinePixels < 3800 && activePx >= 3800);
+							(_lastRefinePixels < 3800 && activePx >= 3800) ||
+							(_lastRefinePixels < 6000 && activePx >= 6000);
 						bool hitNewIcon = iconCnt > _lastRefineIcons && iconCnt >= 2 && activePx >= 300;
+						bool currentIsNonIso = Math.Abs(((activeOri.SliderDegrees % 90) + 90) % 90 - 45) > 2;
 
-						if (hitAreaMilestone || hitNewIcon)
+						if (hitAreaMilestone || hitNewIcon || (currentIsNonIso && activePx >= 250))
 						{
 							ExtractedWireframe? stitchedWf;
 							List<(float DxScreen, float DyScreen)> trailOffsets;
@@ -862,17 +880,25 @@ internal sealed class AutoAlignController : IDisposable
 									PreviousZoneName = _previousZoneName,
 									CalibratedTabScale = CalibratedTabScale,
 									CalibratedCornerScale = CalibratedCornerScale,
-									Isometric45Only = false,
+									Isometric45Only = true,
 									ApplyIsometricUnsquash = true,
 									WalkedTrailScreenOffsets = trailOffsets,
 								};
 								var rRes = MapOrientationMatcher.MatchSingleWireframe(stitchedWf, template, rOpts);
 								if (rRes.Status != AlignMatchStatus.NoMapDetected && rRes.RankedCandidates.Count > 0)
 								{
+									// Multi-room mosaic has vastly more geometric evidence than an early 1-room guess!
+									bool multiRoomAuthority =
+										activePx >= Math.Max(1600, _lockedActivePixels * 2) &&
+										rRes.Best.Orientation != activeOri &&
+										rRes.Margin >= 0.04f &&
+										rRes.ConfidencePercent >= Math.Max(48, _lockedConfidence - 8);
 									bool better =
-										(rRes.Status == AlignMatchStatus.Locked && rRes.ConfidencePercent >= Math.Max(72, _lockedConfidence + 4)) ||
-										(rRes.Status == AlignMatchStatus.Locked && _lockedConfidence < 70) ||
-										(rRes.ConfidencePercent >= _lockedConfidence + 12 && rRes.Margin >= 0.08f);
+										currentIsNonIso ||
+										multiRoomAuthority ||
+										(rRes.Status == AlignMatchStatus.Locked && rRes.ConfidencePercent >= Math.Max(70, _lockedConfidence + 3)) ||
+										(rRes.Status == AlignMatchStatus.Locked && _lockedConfidence < 72) ||
+										(rRes.ConfidencePercent >= _lockedConfidence + 10 && rRes.Margin >= 0.06f);
 									if (better) refined = rRes;
 								}
 							}
@@ -944,8 +970,12 @@ internal sealed class AutoAlignController : IDisposable
 					_candidateIndex = 0;
 					_lockedOrientation = r.Best.Orientation;
 					_lockedConfidence = r.ConfidencePercent;
+					_lockedActivePixels = Math.Max(_lockedActivePixels, r.ActiveEdgePixels);
 					string? sKey = BuildSeedKey(_activeAreaCode, _activeSeed, svgPath);
-					if (sKey != null && r.Status == AlignMatchStatus.Locked) _seedOrientationCache[sKey] = r.Best.Orientation;
+					if (sKey != null && r.Status == AlignMatchStatus.Locked && r.ConfidencePercent >= 80 && r.Margin >= 0.12f)
+					{
+						_seedOrientationCache[sKey] = r.Best.Orientation;
+					}
 					OrientationReady?.Invoke(r.Best.Orientation, r, r.Status == AlignMatchStatus.Locked);
 					EmitStatus($"已渐进精校 {r.Best.Orientation.DisplayLabel} · {r.ConfidencePercent}% [拼图复核]",
 						r.Status == AlignMatchStatus.Locked ? AlignVisualTone.Locked : AlignVisualTone.Idle,

@@ -188,7 +188,9 @@ internal static class SvgTemplateBuilder
 		float diagDim = MathF.Sqrt(contentW * contentW + contentH * contentH);
 		float maxDim = Math.Max(contentW, contentH);
 
-		int gridSize = maxDim > 2600f ? 256 : 128;
+		// Use crisp 256x256 template for all medium/large Act 2-3 maps (>1450 SVG units) so multi-tower
+		// dungeons like Spire of Deshar retain hollow towers and sharp narrow bridges instead of solid blobs!
+		int gridSize = maxDim > 1450f ? 256 : 128;
 		float usableSpan = gridSize * 0.78f;
 		float svgUnitsPerPx = Math.Max(maxDim / (gridSize * 0.72f), diagDim / usableSpan);
 		float cxSvg = (minX + maxX) * 0.5f;
