@@ -170,7 +170,7 @@ internal static class MinimapExtractor
 		bool cornerActive = !tabZoneHeaderVisible && corner.ActiveEdgePixels >= 35 && corner.ConnectedComponentCount >= 1;
 		PixelRect wideTabRoi = cornerActive
 			? ClampRect(new PixelRect((int)(frameW * 0.12), (int)(frameH * 0.10), (int)(frameW * 0.68), (int)(frameH * 0.68)), frameW, frameH)
-			: ClampRect(new PixelRect((int)(frameW * 0.08), (int)(frameH * 0.07), (int)(frameW * 0.89), (int)(frameH * 0.73)), frameW, frameH);
+			: ClampRect(new PixelRect((int)(frameW * 0.05), (int)(frameH * 0.01), (int)(frameW * 0.89), (int)(frameH * 0.78)), frameW, frameH);
 
 		// Skip expensive Tab extraction completely when Corner Minimap is cleanly active & exclusive!
 		if (cornerExclusive)
@@ -273,11 +273,24 @@ internal static class MinimapExtractor
 		var filteredIcons = new List<DetectedMinimapIcon>(icons.Count);
 		foreach (var ic in icons)
 		{
+			if (!isCorner && ic.ScreenX >= frameW * 0.78f && ic.ScreenY <= frameH * 0.28f)
+			{
+				continue; // Top-right PoE2 zone info header (e.g. "【Lv.2 • 傳送點】")
+			}
 			if (isCorner && ic.Kind == DetectedIconKind.Entrance &&
 			    MathF.Abs(ic.ScreenX - cornerCenterX) <= playerCrossExclRad &&
 			    MathF.Abs(ic.ScreenY - cornerCenterY) <= playerCrossExclRad)
 			{
 				continue;
+			}
+			if (ic.Kind == DetectedIconKind.Waypoint)
+			{
+				// PoE2 zones have at most 1 Waypoint; >=2 pale-blue blobs aligned horizontally are 3D Chinese nameplate letters!
+				int horizontalPeers = icons.Count(other =>
+					other.Kind == DetectedIconKind.Waypoint &&
+					MathF.Abs(other.ScreenY - ic.ScreenY) <= 16f * scaleFactor &&
+					MathF.Abs(other.ScreenX - ic.ScreenX) <= 160f * scaleFactor);
+				if (horizontalPeers >= 2) continue;
 			}
 			if (ic.Kind != DetectedIconKind.Entrance)
 			{
@@ -626,11 +639,9 @@ internal static class MinimapExtractor
 
 		if (maxRidge < 15f)
 		{
-			if (source == MapCaptureSource.TabOverlay)
-			{
-				var customFallback = TryExtractCustomColorThinLines(bgra, frameW, frameH, roi, step, w, h, excluded, source, roiIcons);
-				if (customFallback != null) return customFallback;
-			}
+			bool goldOnly = source == MapCaptureSource.CornerMinimap;
+			var customFallback = TryExtractCustomColorThinLines(bgra, frameW, frameH, roi, step, w, h, excluded, source, roiIcons, goldOnly);
+			if (customFallback != null) return customFallback;
 			return Empty(source, roi, frameW, frameH, roiIcons);
 		}
 
@@ -791,10 +802,13 @@ internal static class MinimapExtractor
 			}).ToList();
 		}
 
-		if (source == MapCaptureSource.TabOverlay && activeCount < 110)
+		int customTriggerCap = source == MapCaptureSource.TabOverlay ? 460 : 140;
+		if (activeCount < customTriggerCap)
 		{
-			var customFallback = TryExtractCustomColorThinLines(bgra, frameW, frameH, roi, step, w, h, excluded, source, insideIcons);
-			if (customFallback != null && customFallback.ActiveEdgePixels > activeCount + 60)
+			bool goldOnly = source == MapCaptureSource.CornerMinimap;
+			var customFallback = TryExtractCustomColorThinLines(bgra, frameW, frameH, roi, step, w, h, excluded, source, insideIcons, goldOnly);
+			int minOverride = goldOnly ? Math.Max((int)(activeCount * 1.50f) + 70, 110) : Math.Max((int)(activeCount * 1.40f) + 80, 140);
+			if (customFallback != null && customFallback.ActiveEdgePixels > minOverride)
 			{
 				return customFallback;
 			}
@@ -832,15 +846,15 @@ internal static class MinimapExtractor
 	}
 
 	/// <summary>
-	/// Adaptive color-agnostic thin-line extractor for custom-colored or neutral white/gray revealed map outlines:
-	/// Only triggers when default steel-blue extraction finds few pixels. Requires razor-sharp 1-2px ridge cross-sections
-	/// with consistent narrow color bucket forming long low-fill connected curves (rejects 3D terrain, fire spells, &amp; quest text).
+	/// Adaptive color-agnostic thin-line extractor for custom-colored or gold/olive-yellow/white/green revealed map outlines
+	/// (empirically calibrated against live PoE2 gold-border map-reveal screenshots!).
+	/// Requires razor-sharp 1-2px raw brightness cross-section drops on BOTH sides + low-fill connected curves.
 	/// </summary>
 	private static ExtractedWireframe? TryExtractCustomColorThinLines(
 		byte[] bgra, int frameW, int frameH, PixelRect roi, float step, int w, int h,
-		byte[] excluded, MapCaptureSource source, List<DetectedMinimapIcon> roiIcons)
+		byte[] excluded, MapCaptureSource source, List<DetectedMinimapIcon> roiIcons, bool goldOnly = false)
 	{
-		if (source != MapCaptureSource.TabOverlay || w < 16 || h < 16) return null;
+		if (w < 16 || h < 16) return null;
 
 		int total = w * h;
 		float[] chR = new float[total];
@@ -848,15 +862,16 @@ internal static class MinimapExtractor
 		float[] chB = new float[total];
 		float[] chL = new float[total];
 		float[] chMax = new float[total];
+		float[] chYel = new float[total];
 
-		bool boxSample = step >= 1.45f;
-		int rightQuestCutSx = (int)(frameW * 0.79f);
-		int bottomHudCutSy = (int)(frameH * 0.80f);
+		bool boxSample3 = step >= 2.2f;
+		bool boxSample2 = !boxSample3 && step >= 1.45f;
+		int rightQuestCutSx = source == MapCaptureSource.TabOverlay ? (int)(frameW * 0.79f) : frameW;
+		int bottomHudCutSy = source == MapCaptureSource.TabOverlay ? (int)(frameH * 0.80f) : frameH;
 
 		for (int y = 0; y < h; y++)
 		{
 			int sy0 = roi.Y + (int)(y * step);
-			int sy1 = boxSample ? Math.Min(frameH - 1, sy0 + 1) : sy0;
 			int row = y * w;
 			for (int x = 0; x < w; x++)
 			{
@@ -867,19 +882,27 @@ internal static class MinimapExtractor
 					continue;
 				}
 				float r, g, b;
-				if (boxSample)
+				if (boxSample3 || boxSample2)
 				{
-					int sx1 = Math.Min(frameW - 1, sx0 + 1);
-					int p00 = (sy0 * frameW + sx0) * 4;
-					int p10 = (sy0 * frameW + sx1) * 4;
-					int p01 = (sy1 * frameW + sx0) * 4;
-					int p11 = (sy1 * frameW + sx1) * 4;
-					// Pick brightest max-channel pixel in 2x2 block so thin 1px custom-colored lines survive downsampling
-					int bestP = p00;
-					int bestV = Math.Max(bgra[p00], Math.Max(bgra[p00 + 1], bgra[p00 + 2]));
-					int v10 = Math.Max(bgra[p10], Math.Max(bgra[p10 + 1], bgra[p10 + 2])); if (v10 > bestV) { bestV = v10; bestP = p10; }
-					int v01 = Math.Max(bgra[p01], Math.Max(bgra[p01 + 1], bgra[p01 + 2])); if (v01 > bestV) { bestV = v01; bestP = p01; }
-					int v11 = Math.Max(bgra[p11], Math.Max(bgra[p11 + 1], bgra[p11 + 2])); if (v11 > bestV) { bestP = p11; }
+					int kMax = boxSample3 ? 2 : 1;
+					int bestP = (sy0 * frameW + sx0) * 4;
+					int bestV = -9999;
+					for (int ky = 0; ky <= kMax; ky++)
+					{
+						int sy = Math.Min(frameH - 1, sy0 + ky);
+						int fRow = sy * frameW;
+						for (int kx = 0; kx <= kMax; kx++)
+						{
+							int sx = Math.Min(frameW - 1, sx0 + kx);
+							int p = (fRow + sx) * 4;
+							int bb = bgra[p], gg = bgra[p + 1], rr = bgra[p + 2];
+							int maxC = Math.Max(bb, Math.Max(gg, rr));
+							int minRG = Math.Min(rr, gg);
+							int goldBoost = minRG + Math.Max(0, minRG - bb) * 3 - Math.Abs(rr - gg);
+							int v = goldOnly ? goldBoost : Math.Max(maxC, goldBoost);
+							if (v > bestV) { bestV = v; bestP = p; }
+						}
+					}
 					b = bgra[bestP]; g = bgra[bestP + 1]; r = bgra[bestP + 2];
 				}
 				else
@@ -890,6 +913,7 @@ internal static class MinimapExtractor
 				chR[idx] = r; chG[idx] = g; chB[idx] = b;
 				chL[idx] = 0.299f * r + 0.587f * g + 0.114f * b;
 				chMax[idx] = MathF.Max(r, MathF.Max(g, b));
+				chYel[idx] = MathF.Min(r, g) - b;
 			}
 		}
 
@@ -897,16 +921,18 @@ internal static class MinimapExtractor
 		float[] bgG = BoxMean(chG, w, h, 4);
 		float[] bgB = BoxMean(chB, w, h, 4);
 		float[] bgL = BoxMean(chL, w, h, 4);
+		float[] bgYel = BoxMean(chYel, w, h, 4);
 
-		// Compute sharp positive color-contrast impulse & quantize into non-blue custom outline color buckets
-		// (default steel-blue & dim blue-gray are already handled cleanly by Pass 1 with full puddle suppression!):
-		// 0=White/Gray, 1=Green, 2=Cyan, 3=Purple/Magenta, 4=Yellow/Gold
+		// Quantize sharp positive color-contrast ridges into non-blue custom outline buckets
+		// (default steel-blue & dim blue-gray are already handled cleanly by Pass 1!):
+		// 0=White/Gray, 1=Green, 2=Cyan, 3=Purple/Magenta, 4=Gold/Olive-Yellow (live map-reveal outline!)
 		float[] impulse = new float[total];
 		byte[] bucket = new byte[total];
 		int[] bucketCounts = new int[5];
 
 		for (int y = 4; y < h - 4; y++)
 		{
+			if (source == MapCaptureSource.CornerMinimap && y < (int)(h * 0.04)) continue;
 			int row = y * w;
 			for (int x = 4; x < w - 4; x++)
 			{
@@ -918,20 +944,32 @@ internal static class MinimapExtractor
 				float maxCh = chMax[idx];
 				float minCh = MathF.Min(r, MathF.Min(g, b));
 				float satSpan = maxCh - minCh;
+				float yel = chYel[idx];
+				float dy = yel - bgYel[idx];
+
+				// Bucket 4: Gold / Olive-Yellow map outline (RGB ~ (93..135, 91..130, 52..85) over dark terrain!)
+				if (r >= 82f && g >= 78f && MathF.Abs(r - g) <= 24f && yel >= 18f && dl >= 20f && dy >= 10f && bgL[idx] <= 145f)
+				{
+					impulse[idx] = dl * 0.65f + dy * 0.85f;
+					bucket[idx] = 5; // bk=4 + 1
+					bucketCounts[4]++;
+					continue;
+				}
+				if (goldOnly) continue;
+
 				float peakDelta = MathF.Max(dl, MathF.Max(dr, MathF.Max(dg, db)));
-				if (maxCh < 120f || peakDelta < 26f) continue;
+				if (maxCh < 115f || peakDelta < 26f) continue;
 
 				byte bk;
 				if (satSpan <= 18f)
 				{
-					if (l < 140f || dl < 28f) continue;
+					if (l < 135f || dl < 26f) continue;
 					bk = 0; // Neutral bright white/gray contour
 				}
 				else if (g >= r + 24f && g >= b + 18f) bk = 1; // Green
 				else if (b >= r + 24f && g >= r + 20f && MathF.Abs(b - g) <= 32f) bk = 2; // Cyan
 				else if (r >= g + 26f && b >= g + 26f) bk = 3; // Purple / Magenta
-				else if (r >= b + 32f && g >= b + 28f && MathF.Abs(r - g) <= 30f) bk = 4; // Yellow / Gold
-				else continue; // Skip pure blue (handled in Pass 1) & red/orange (fire spells / blood)
+				else continue;
 
 				impulse[idx] = peakDelta;
 				bucket[idx] = (byte)(bk + 1);
@@ -940,19 +978,23 @@ internal static class MinimapExtractor
 		}
 
 		// Pick the single strongest color bucket that has enough candidate pixels to form a real map outline
-		int bestBk = -1, bestBkCnt = 100;
+		int bestBk = -1, bestBkCnt = goldOnly ? 85 : 100;
 		for (int b = 0; b < 5; b++)
 		{
 			if (bucketCounts[b] > bestBkCnt) { bestBkCnt = bucketCounts[b]; bestBk = b; }
 		}
 		if (bestBk < 0) return null;
 
+		bool isGold = bestBk == 4;
 		byte targetBk = (byte)(bestBk + 1);
 		byte[] binary = new byte[total];
 		float[] gx = new float[total];
 		float[] gy = new float[total];
 		float[] gradMag = new float[total];
 		float maxImp = 0f;
+		float[] rawRef = isGold ? chL : chMax;
+		float minDrop = isGold ? 20f : 26f;
+		float minImp = isGold ? 24f : 26f;
 
 		for (int y = 4; y < h - 4; y++)
 		{
@@ -962,21 +1004,22 @@ internal static class MinimapExtractor
 				int idx = row + x;
 				if (bucket[idx] != targetBk) continue;
 				float c = impulse[idx];
-				float m = chMax[idx];
-				// Strict 1-2px thin-line cross-section check on RAW channel brightness:
-				// peak must drop cleanly by >= 26 on BOTH sides within 2-3px (100% rejects puddle/cliff step edges & 3D noise!)
+				if (c < minImp) continue;
+				float m = rawRef[idx];
+				// Strict 1-2px thin-line cross-section check on RAW brightness:
+				// peak must drop cleanly on BOTH sides within 2-3px (100% rejects puddle/cliff step edges & 3D noise!)
 				bool thinH = c >= impulse[idx - 1] && c >= impulse[idx + 1] &&
-				             m > MathF.Min(chMax[idx - 2], chMax[idx - 3]) + 26f &&
-				             m > MathF.Min(chMax[idx + 2], chMax[idx + 3]) + 26f;
+				             m > MathF.Min(rawRef[idx - 2], rawRef[idx - 3]) + minDrop &&
+				             m > MathF.Min(rawRef[idx + 2], rawRef[idx + 3]) + minDrop;
 				bool thinV = c >= impulse[idx - w] && c >= impulse[idx + w] &&
-				             m > MathF.Min(chMax[idx - 2 * w], chMax[idx - 3 * w]) + 26f &&
-				             m > MathF.Min(chMax[idx + 2 * w], chMax[idx + 3 * w]) + 26f;
+				             m > MathF.Min(rawRef[idx - 2 * w], rawRef[idx - 3 * w]) + minDrop &&
+				             m > MathF.Min(rawRef[idx + 2 * w], rawRef[idx + 3 * w]) + minDrop;
 				bool thinD1 = c >= impulse[idx - w - 1] && c >= impulse[idx + w + 1] &&
-				              m > MathF.Min(chMax[idx - 2 * w - 2], chMax[idx - 3 * w - 3]) + 26f &&
-				              m > MathF.Min(chMax[idx + 2 * w + 2], chMax[idx + 3 * w + 3]) + 26f;
+				              m > MathF.Min(rawRef[idx - 2 * w - 2], rawRef[idx - 3 * w - 3]) + minDrop &&
+				              m > MathF.Min(rawRef[idx + 2 * w + 2], rawRef[idx + 3 * w + 3]) + minDrop;
 				bool thinD2 = c >= impulse[idx - w + 1] && c >= impulse[idx + w - 1] &&
-				              m > MathF.Min(chMax[idx - 2 * w + 2], chMax[idx - 3 * w + 3]) + 26f &&
-				              m > MathF.Min(chMax[idx + 2 * w - 2], chMax[idx + 3 * w - 3]) + 26f;
+				              m > MathF.Min(rawRef[idx - 2 * w + 2], rawRef[idx - 3 * w + 3]) + minDrop &&
+				              m > MathF.Min(rawRef[idx + 2 * w - 2], rawRef[idx + 3 * w - 3]) + minDrop;
 				if (!(thinH || thinV || thinD1 || thinD2)) continue;
 
 				binary[idx] = 1;
@@ -987,7 +1030,7 @@ internal static class MinimapExtractor
 			}
 		}
 
-		if (maxImp < 26f) return null;
+		if (maxImp < minImp) return null;
 
 		int[] visited = new int[total];
 		var queue = new Queue<int>(256);
@@ -998,6 +1041,9 @@ internal static class MinimapExtractor
 		float[] finalV = new float[total];
 		int activeCount = 0, keptComponents = 0, maxSpan = 0;
 		double sumX = 0, sumY = 0, sumW = 0;
+		int minCompPx = isGold ? 14 : 22;
+		int minCompSpan = isGold ? 12 : 20;
+		float maxCompFill = isGold ? 0.25f : 0.22f;
 
 		for (int i = 0; i < total; i++)
 		{
@@ -1029,10 +1075,9 @@ internal static class MinimapExtractor
 			int bw = maxCx - minCx + 1, bh = maxCy - minCy + 1;
 			int span = Math.Max(bw, bh);
 			float fill = (float)compPixels.Count / Math.Max(1, bw * bh);
-			// Strict thin-contour gate: long curves with low bounding-box fill (eliminates 3D foliage, text rows, and spell blobs!)
-			if (compPixels.Count < 22 || span < 20) continue;
+			if (compPixels.Count < minCompPx || span < minCompSpan) continue;
 			if (bh <= 24 && bw >= bh * 2.2f && fill > 0.12f) continue;
-			if (fill > 0.22f) continue;
+			if (fill > maxCompFill) continue;
 
 			keptComponents++;
 			if (span > maxSpan) maxSpan = span;
@@ -1051,7 +1096,9 @@ internal static class MinimapExtractor
 			}
 		}
 
-		if (activeCount < 130 || keptComponents < 1 || maxSpan < 34) return null;
+		int minTotalPx = goldOnly ? 105 : 130;
+		int minMaxSpan = goldOnly ? 22 : 34;
+		if (activeCount < minTotalPx || keptComponents < 1 || maxSpan < minMaxSpan) return null;
 
 		return new ExtractedWireframe
 		{

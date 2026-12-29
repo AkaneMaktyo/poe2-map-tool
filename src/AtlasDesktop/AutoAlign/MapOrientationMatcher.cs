@@ -574,9 +574,9 @@ internal static class MapOrientationMatcher
 		float[] scales = options.CustomScaleLadder is { Length: > 0 }
 			? options.CustomScaleLadder.Where(s => s >= 0.72f && s <= 2.10f).ToArray()
 			: calScale is >= 0.72f and <= 2.10f
-				? new[] { calScale.Value * 0.90f, calScale.Value, calScale.Value * 1.12f, 1.24f }
-				: new[] { 0.90f, 1.04f, 1.18f, 1.34f, 1.54f, 1.76f };
-		if (scales.Length == 0) scales = new[] { 0.92f, 1.08f, 1.24f, 1.42f, 1.64f };
+				? new[] { MathF.Max(0.75f, calScale.Value * 0.88f), calScale.Value, calScale.Value * 1.12f, 1.24f }
+				: new[] { 0.80f, 0.92f, 1.06f, 1.20f, 1.38f, 1.58f, 1.80f };
+		if (scales.Length == 0) scales = new[] { 0.82f, 0.96f, 1.12f, 1.28f, 1.48f };
 
 		int sliceCount = template.Slices.Length;
 		var bestByOrient = new OrientationCandidate[sliceCount];
@@ -598,12 +598,24 @@ internal static class MapOrientationMatcher
 			OrientationCandidate best = bestByOrient[sIdx];
 			float bestWalk = 0f;
 
+			bool hasPrevZoneMarker = !string.IsNullOrWhiteSpace(options.PreviousZoneName) &&
+				tplEntrances.Any(m =>
+					m.ResolvedTitle.Contains(options.PreviousZoneName, StringComparison.OrdinalIgnoreCase) ||
+					options.PreviousZoneName.Contains(m.ResolvedTitle, StringComparison.OrdinalIgnoreCase) ||
+					m.RawTitle.Contains(options.PreviousZoneName, StringComparison.OrdinalIgnoreCase));
+
 			foreach (var icEnt in entrances)
 			{
+				float entDistFromPlayer = MathF.Sqrt(
+					(icEnt.ScreenX - playerScreenX) * (icEnt.ScreenX - playerScreenX) +
+					(icEnt.ScreenY - playerScreenY) * (icEnt.ScreenY - playerScreenY)) * heightNorm;
+				bool entranceNearPlayer = entDistFromPlayer <= 240f;
+
 				foreach (var mEnt in tplEntrances)
 				{
 					bool matchesPrevZone = !string.IsNullOrWhiteSpace(options.PreviousZoneName) &&
 						(mEnt.ResolvedTitle.Contains(options.PreviousZoneName, StringComparison.OrdinalIgnoreCase) ||
+						 options.PreviousZoneName.Contains(mEnt.ResolvedTitle, StringComparison.OrdinalIgnoreCase) ||
 						 mEnt.RawTitle.Contains(options.PreviousZoneName, StringComparison.OrdinalIgnoreCase));
 
 					foreach (float s1080 in scales)
@@ -680,6 +692,10 @@ internal static class MapOrientationMatcher
 						float scaleDist = MathF.Abs(MathF.Log(s1080 / 1.18f));
 						float scalePrior = -scaleDist * 0.16f;
 
+						float prevZoneAdj = (options.UseEntrancePrior && hasPrevZoneMarker && entranceNearPlayer)
+							? (matchesPrevZone ? 0.28f : -0.22f)
+							: (matchesPrevZone ? 0.14f : 0f);
+
 						float score =
 							inWalkRatio * 0.72f +
 							strictRatio * 0.10f +
@@ -689,7 +705,7 @@ internal static class MapOrientationMatcher
 							trailBonus +
 							scalePrior +
 							(playerIn ? 0.10f : -0.22f) +
-							(matchesPrevZone ? 0.10f : 0f);
+							prevZoneAdj;
 
 						if (score > best.Score)
 						{
@@ -727,8 +743,9 @@ internal static class MapOrientationMatcher
 			Math.Clamp(margin / 0.16f, 0f, 1f) * 42f +
 			Math.Clamp(top1.EdgeOverlap / 0.60f, 0f, 1f) * 14f), 10, 96);
 
+		bool strongLandslide = top1Walk >= 0.80f && top1.CenterWalkable && margin >= 0.14f && confidence >= 76;
 		AlignMatchStatus status =
-			(top1Walk >= 0.85f && top1.CenterWalkable && margin >= 0.08f && confidence >= 72) ? AlignMatchStatus.Locked
+			((top1Walk >= 0.85f && top1.CenterWalkable && margin >= 0.08f && confidence >= 72) || strongLandslide) ? AlignMatchStatus.Locked
 			: (top1Walk >= 0.78f && margin >= 0.04f && confidence >= 52) ? AlignMatchStatus.Tentative
 			: AlignMatchStatus.Ambiguous;
 
@@ -1741,7 +1758,7 @@ internal static class MapOrientationMatcher
 			                    previousZoneName!.Contains(m.ResolvedTitle, StringComparison.OrdinalIgnoreCase) ||
 			                    m.RawTitle.Contains(previousZoneName!, StringComparison.OrdinalIgnoreCase));
 
-			float bonus = (matchesPrev ? 0.22f : 0.10f) * falloff;
+			float bonus = (matchesPrev ? 0.26f : 0.08f) * falloff;
 			if (bonus > bestBonus) { bestBonus = bonus; nearEntrance = true; }
 		}
 		return bestBonus;
