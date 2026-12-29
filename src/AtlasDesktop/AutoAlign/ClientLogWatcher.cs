@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -36,6 +37,10 @@ internal sealed class ClientLogWatcher : IDisposable
 	private static readonly Regex IgnoreSceneRegex = new(
 		@"^(?:\(null\)|\(unknown\)|Login|CharacterSelect|第\d+章|异界)$",
 		RegexOptions.Compiled | RegexOptions.IgnoreCase);
+	// Strip PoE2 markup & third-party localization tags like "<EF5>{【Lv.2 · 傳送點】}" or "【Lv.2】"
+	private static readonly Regex StripMarkupTagRegex = new(
+		@"<[^>]*>|\{[^}]*\}|【[^】]*】|\[[^\]]*\]",
+		RegexOptions.Compiled);
 	// International / TW / Standard CN chat-log fallback: ": You have entered Red Vale." or ": 你已进入 红谷。"
 	private static readonly Regex EnteredFallbackRegex = new(
 		@"\[INFO Client \d+\]\s*:\s*(?:You have entered|你已进入|你已進入)\s*(?<zone>[^。.\r\n]+)",
@@ -44,6 +49,8 @@ internal sealed class ClientLogWatcher : IDisposable
 	private readonly object _sync = new();
 	private Timer? _pollTimer;
 	private string? _logPath;
+	private bool _allowAutoSwitch = true;
+	private DateTime _lastSwitchCheckUtc = DateTime.MinValue;
 	private long _fileOffset;
 	private string _lineRemainder = "";
 
@@ -80,14 +87,73 @@ internal sealed class ClientLogWatcher : IDisposable
 	/// </summary>
 	public void PollNow() => PollTick(null);
 
-	public static string? AutoDiscoverClientLog(string? preferredPath = null)
+	public static string CleanZoneName(string? raw)
 	{
-		if (!string.IsNullOrWhiteSpace(preferredPath) && File.Exists(preferredPath))
+		if (string.IsNullOrWhiteSpace(raw)) return "";
+		string s = raw.Trim();
+		if (IgnoreSceneRegex.IsMatch(s)) return "";
+		s = StripMarkupTagRegex.Replace(s, "").Trim();
+		s = s.TrimEnd('。', '.', ' ', '\t');
+		if (string.IsNullOrWhiteSpace(s) || IgnoreSceneRegex.IsMatch(s)) return "";
+		return s;
+	}
+
+	/// <summary>
+	/// Returns the Client.txt belonging to a currently running Path of Exile 2 process (Steam / WeGame / Standalone),
+	/// ensuring switching between clients never gets stuck on a stale saved ClientLogPath.
+	/// </summary>
+	public static string? TryGetActiveProcessClientLog()
+	{
+		try
+		{
+			foreach (Process proc in Process.GetProcesses())
+			{
+				try
+				{
+					string name = proc.ProcessName;
+					if (!name.StartsWith("PathOfExile", StringComparison.OrdinalIgnoreCase)) continue;
+					string? exePath = proc.MainModule?.FileName;
+					if (string.IsNullOrWhiteSpace(exePath)) continue;
+					string? dir = Path.GetDirectoryName(exePath);
+					if (string.IsNullOrWhiteSpace(dir)) continue;
+					string log = Path.Combine(dir, "logs", "Client.txt");
+					if (File.Exists(log)) return log;
+				}
+				catch
+				{
+				}
+				finally
+				{
+					proc.Dispose();
+				}
+			}
+		}
+		catch
+		{
+		}
+		return null;
+	}
+
+	public static string? AutoDiscoverClientLog(string? preferredPath = null, bool strictPreferred = false)
+	{
+		if (strictPreferred && !string.IsNullOrWhiteSpace(preferredPath) && File.Exists(preferredPath))
 		{
 			return preferredPath;
 		}
 
+		// 1. Highest priority: Client.txt of the currently running PoE2 process!
+		string? activeProcLog = TryGetActiveProcessClientLog();
+		if (!string.IsNullOrWhiteSpace(activeProcLog))
+		{
+			return activeProcLog;
+		}
+
+		// 2. Otherwise collect ALL known installations (plus preferredPath) and pick the most recently written one!
 		var candidates = new List<FileInfo>();
+		if (!string.IsNullOrWhiteSpace(preferredPath))
+		{
+			TryAddCandidate(candidates, preferredPath);
+		}
 		string[] drives = { "C:", "D:", "E:", "F:", "G:" };
 		string[] relativePaths =
 		{
@@ -148,7 +214,7 @@ internal sealed class ClientLogWatcher : IDisposable
 		}
 	}
 
-	public bool Start(string? logPath)
+	public bool Start(string? logPath, bool allowAutoSwitch = true)
 	{
 		Stop();
 		if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath))
@@ -160,6 +226,8 @@ internal sealed class ClientLogWatcher : IDisposable
 		lock (_sync)
 		{
 			_logPath = logPath;
+			_allowAutoSwitch = allowAutoSwitch;
+			_lastSwitchCheckUtc = DateTime.UtcNow;
 			_lineRemainder = "";
 			PrimeRecentStateFromTail(logPath);
 			_pollTimer = new Timer(PollTick, null, 350, 350);
@@ -207,6 +275,30 @@ internal sealed class ClientLogWatcher : IDisposable
 		List<ZoneEnteredEvent>? eventsToEmit = null;
 		lock (_sync)
 		{
+			// Periodically check if a different PoE2 client (e.g. Steam vs WeGame) became active and hot-switch!
+			if (_allowAutoSwitch && (DateTime.UtcNow - _lastSwitchCheckUtc).TotalSeconds >= 4.0)
+			{
+				_lastSwitchCheckUtc = DateTime.UtcNow;
+				string? activeLog = TryGetActiveProcessClientLog();
+				if (!string.IsNullOrWhiteSpace(activeLog) &&
+				    !string.Equals(activeLog, _logPath, StringComparison.OrdinalIgnoreCase))
+				{
+					_logPath = activeLog;
+					_lineRemainder = "";
+					_currentZoneName = null;
+					_previousZoneName = null;
+					_pendingAreaCode = null;
+					_pendingSeed = null;
+					_pendingSceneZone = null;
+					PrimeRecentStateFromTail(activeLog);
+					if (!string.IsNullOrWhiteSpace(_currentZoneName))
+					{
+						eventsToEmit ??= new List<ZoneEnteredEvent>();
+						eventsToEmit.Add(new ZoneEnteredEvent(_currentZoneName, _pendingAreaCode, _pendingSeed, _previousZoneName, IsLoadingComplete: true));
+					}
+				}
+			}
+
 			if (string.IsNullOrWhiteSpace(_logPath) || !File.Exists(_logPath)) return;
 			try
 			{
@@ -283,8 +375,8 @@ internal sealed class ClientLogWatcher : IDisposable
 			Match m = SceneSourceRegex.Match(line);
 			if (m.Success)
 			{
-				string zone = m.Groups["zone"].Value.Trim();
-				if (!string.IsNullOrEmpty(zone) && !IgnoreSceneRegex.IsMatch(zone))
+				string zone = CleanZoneName(m.Groups["zone"].Value);
+				if (!string.IsNullOrEmpty(zone))
 				{
 					_pendingSceneZone = zone;
 					// Emit immediate pre-switch event (IsLoadingComplete=false) so UI & phone switch map instantly during loading screen!
@@ -299,9 +391,9 @@ internal sealed class ClientLogWatcher : IDisposable
 			Match m = LoadingScreenRegex.Match(line);
 			if (m.Success)
 			{
-				string zone = m.Groups["zone"].Value.Trim();
-				if (string.IsNullOrEmpty(zone) || IgnoreSceneRegex.IsMatch(zone)) zone = _pendingSceneZone ?? "";
-				if (!string.IsNullOrEmpty(zone) && !IgnoreSceneRegex.IsMatch(zone))
+				string zone = CleanZoneName(m.Groups["zone"].Value);
+				if (string.IsNullOrEmpty(zone)) zone = _pendingSceneZone ?? "";
+				if (!string.IsNullOrEmpty(zone))
 				{
 					return CommitZoneEntry(zone, isLoadingComplete: true, emitEvents);
 				}
@@ -316,8 +408,8 @@ internal sealed class ClientLogWatcher : IDisposable
 			Match m = EnteredFallbackRegex.Match(line);
 			if (m.Success)
 			{
-				string zone = m.Groups["zone"].Value.Trim();
-				if (!string.IsNullOrEmpty(zone) && !IgnoreSceneRegex.IsMatch(zone))
+				string zone = CleanZoneName(m.Groups["zone"].Value);
+				if (!string.IsNullOrEmpty(zone))
 				{
 					return CommitZoneEntry(zone, isLoadingComplete: true, emitEvents);
 				}

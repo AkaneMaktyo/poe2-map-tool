@@ -2495,7 +2495,7 @@ public class CampaignWindow : Window, IComponentConnector, IStyleConnector
 
 	private (ChapterData? Chapter, GuideTask? Task) FindTaskForZoneName(string zoneName)
 	{
-		string target = zoneName.Trim();
+		string target = ClientLogWatcher.CleanZoneName(zoneName);
 		if (string.IsNullOrEmpty(target)) return (null, null);
 
 		var matches = new List<(ChapterData Chapter, GuideTask Task, int Priority)>();
@@ -2516,10 +2516,16 @@ public class CampaignWindow : Window, IComponentConnector, IStyleConnector
 					string.Equals(cnName, target, StringComparison.OrdinalIgnoreCase) ||
 					string.Equals(twName, target, StringComparison.OrdinalIgnoreCase);
 
-				if (!exact) continue;
+				// Single-character homophone/localization variant fallback for >=4-char zone names (e.g. 克里菲尔 <-> 克里费尔)
+				bool nearVariant = !exact && target.Length >= 4 && (
+					IsSingleCharVariant(cnName, target) ||
+					IsSingleCharVariant(twName, target) ||
+					IsSingleCharVariant(t.Title, target));
 
-				// Rank preference: current chapter > uncompleted task > nearest task number at/after current
-				int prio = 0;
+				if (!exact && !nearVariant) continue;
+
+				// Rank preference: exact match > current chapter > uncompleted task > nearest task number at/after current
+				int prio = exact ? 200 : 0;
 				if (ch.Number == currentChapNum) prio += 100;
 				if (!t.IsComplete) prio += 40;
 				if (ch.Number == currentChapNum && t.Number >= currentTaskNum) prio += 20 - Math.Min(19, t.Number - currentTaskNum);
@@ -2530,6 +2536,21 @@ public class CampaignWindow : Window, IComponentConnector, IStyleConnector
 		if (matches.Count == 0) return (null, null);
 		var best = matches.OrderByDescending(m => m.Priority).ThenBy(m => m.Chapter.Number).ThenBy(m => m.Task.Number).First();
 		return (best.Chapter, best.Task);
+	}
+
+	private static bool IsSingleCharVariant(string a, string b)
+	{
+		if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b) || a.Length != b.Length || a.Length < 4) return false;
+		int diff = 0;
+		for (int i = 0; i < a.Length; i++)
+		{
+			if (char.ToLowerInvariant(a[i]) != char.ToLowerInvariant(b[i]))
+			{
+				diff++;
+				if (diff > 1) return false;
+			}
+		}
+		return diff == 1;
 	}
 
 	private void SwitchToChapterAndTask(ChapterData targetChapter, GuideTask targetTask)
