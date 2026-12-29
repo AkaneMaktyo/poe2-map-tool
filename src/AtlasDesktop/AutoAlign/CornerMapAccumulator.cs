@@ -59,6 +59,25 @@ internal sealed class CornerMapAccumulator
 	private float _prevPxPerOdomCell;
 	private float _prevOdomEnergy;
 
+	// Dedicated Tab-overlay visual odometry spectra (enables seamless full-map stitching & zero-drift tracking when Tab stays open!)
+	private float[]? _tabKeyRe;
+	private float[]? _tabKeyIm;
+	private float _tabKeyPxPerCell;
+	private float _tabKeyEnergy;
+	private float _tabKeyPlayerX;
+	private float _tabKeyPlayerY;
+	private float[]? _tabPrevRe;
+	private float[]? _tabPrevIm;
+	private float _tabPrevPxPerCell;
+	private float _tabPrevEnergy;
+	private float _tabScaleToCorner = 1.0f;
+	private MapCaptureSource _lastInputSource = MapCaptureSource.None;
+
+	// Shift-invariant Spawn World Origin (first valid frame after entering a zone) for Spawn-Entrance Orientation Disambiguation!
+	private bool _hasSpawnOrigin;
+	private float _spawnWorldX;
+	private float _spawnWorldY;
+
 	private float _curPlayerX = CanvasSize * 0.5f;
 	private float _curPlayerY = CanvasSize * 0.5f;
 	private float _screenPxPerCanvasCell = 1.4f;
@@ -102,6 +121,17 @@ internal sealed class CornerMapAccumulator
 		_prevOdomRe = null;
 		_prevOdomIm = null;
 		_prevOdomEnergy = 0f;
+		_tabKeyRe = null;
+		_tabKeyIm = null;
+		_tabKeyEnergy = 0f;
+		_tabPrevRe = null;
+		_tabPrevIm = null;
+		_tabPrevEnergy = 0f;
+		_tabScaleToCorner = 1.0f;
+		_lastInputSource = MapCaptureSource.None;
+		_hasSpawnOrigin = false;
+		_spawnWorldX = CanvasSize * 0.5f;
+		_spawnWorldY = CanvasSize * 0.5f;
 		_curPlayerX = CanvasSize * 0.5f;
 		_curPlayerY = CanvasSize * 0.5f;
 		_stitchedFrames = 0;
@@ -137,6 +167,20 @@ internal sealed class CornerMapAccumulator
 		{
 			InitializeFromWireframe(corner, curRe, curIm, curPxPerOdom, curEnergy, isTab: false);
 			return corner;
+		}
+
+		// Seamless Tab -> Corner handoff: preserve full stitched map & spawn origin, just anchor Corner keyframe at current player pos!
+		if (_lastInputSource == MapCaptureSource.TabOverlay || _keyOdomRe == null)
+		{
+			_keyOdomRe = curRe; _keyOdomIm = curIm; _keyPxPerOdomCell = curPxPerOdom; _keyOdomEnergy = curEnergy;
+			_keyPlayerX = _curPlayerX; _keyPlayerY = _curPlayerY;
+			_prevOdomRe = curRe; _prevOdomIm = curIm; _prevPxPerOdomCell = curPxPerOdom; _prevOdomEnergy = curEnergy;
+			_lostOdomStreak = 0;
+			_lastInputSource = MapCaptureSource.CornerMinimap;
+			RefreshLiveOverlayOnly(corner, _curPlayerX, _curPlayerY);
+			_lastSourceLabel = "小地图";
+			_lastUpdatedUtc = DateTime.UtcNow;
+			return _stitchedFrames >= 2 ? ExportStitchedWireframe(corner) : corner;
 		}
 
 		// 1. Primary spatial-keyframe visual odometry (zero accumulated rounding drift while standing still!)
@@ -246,57 +290,153 @@ internal sealed class CornerMapAccumulator
 			}
 		}
 
+		_lastInputSource = MapCaptureSource.CornerMinimap;
 		return _stitchedFrames >= 2 ? ExportStitchedWireframe(corner) : corner;
 	}
 
 	/// <summary>
-	/// Tab-Flash Full-Map Sync: when the player briefly opens the full-screen Tab overlay (0.5s),
-	/// merges PoE2's official complete explored Tab wireframe into the persistent mosaic centered on the player,
-	/// instantly bridging any checkpoint-teleport gaps!
+	/// Seamless Tab-Overlay Integration + Continuous Tab-to-Tab Visual Odometry:
+	/// - On first Tab frame (or Corner -> Tab switch): merges PoE2's wide Tab outline into the persistent canvas centered on player,
+	///   estimates Tab-to-Corner scale ratio, and anchors the Tab odometry keyframe.
+	/// - On consecutive Tab frames (when user keeps Tab open while running!): tracks exact player movement via 2D Hann-windowed
+	///   visual odometry so walking 1-2 screens stitches 80%-100% of the entire zone outline with zero stationary drift!
 	/// </summary>
 	public bool IntegrateTabSnapshot(ExtractedWireframe wideTab)
 	{
-		if (wideTab.Source != MapCaptureSource.TabOverlay || wideTab.ActiveEdgePixels < 220)
+		if (wideTab.Source != MapCaptureSource.TabOverlay || wideTab.ActiveEdgePixels < 140)
 		{
 			return false;
 		}
+
+		BuildTabOdomSpectrum(wideTab, out float[]? curTabRe, out float[]? curTabIm, out float curTabPxPerCell, out float curTabEnergy);
+		bool freshCanvas = false;
 
 		if (_stitchedFrames == 0 || _frameW != wideTab.GameFrameWidth || _frameH != wideTab.GameFrameHeight)
 		{
 			Reset();
 			_frameW = wideTab.GameFrameWidth;
 			_frameH = wideTab.GameFrameHeight;
-			// Match standard Corner extraction density (~1.3..1.5 px/cell at 2K) so subsequent Corner frames blend 1:1
-			int cornerSize = Math.Clamp((int)MathF.Round(_frameH * 0.254f), 140, Math.Min(_frameW / 3, _frameH / 2));
-			_screenPxPerCanvasCell = MathF.Max(1.2f, cornerSize / 280f);
+			// Wide physical cell (~2.5..3.4 px/cell -> 640x640 covers ~2100x2100 screen px on 2K!)
+			// so half/full-screen revealed Tab outlines are NEVER clipped at the canvas border!
+			_screenPxPerCanvasCell = MathF.Max(2.2f, _frameH / 440f);
 			_curPlayerX = CanvasSize * 0.5f;
 			_curPlayerY = CanvasSize * 0.5f;
+			_spawnWorldX = WorldPlayerX;
+			_spawnWorldY = WorldPlayerY;
+			_hasSpawnOrigin = true;
 			_mosaicTrail.Add((_curPlayerX, _curPlayerY));
+			_tabScaleToCorner = 1.0f;
+			freshCanvas = true;
 		}
 
 		float tabPlayerSx = _frameW * 0.50f;
 		float tabPlayerSy = _frameH * 0.48f;
 
-		// Estimate best Tab-to-Corner scale ratio against existing persistent walls if already stitched (default 1.0f)
-		float tabScaleToCorner = 1.0f;
-		if (_activePersistentPixels >= 300)
+		bool wasTabActive = !freshCanvas && _lastInputSource == MapCaptureSource.TabOverlay && _tabKeyRe != null && curTabRe != null && curTabEnergy >= 10f;
+		bool tabMoved = false;
+		bool tabStationary = false;
+
+		if (wasTabActive)
 		{
-			float[] testScales = { 0.86f, 0.94f, 1.00f, 1.07f, 1.15f };
-			int bestHits = -1;
-			foreach (float sc in testScales)
+			bool keyOk = MeasureShift(_tabKeyRe, _tabKeyIm, _tabKeyPxPerCell, _tabKeyEnergy,
+				curTabRe!, curTabIm!, curTabPxPerCell, curTabEnergy, out float keyMoveX, out float keyMoveY, out float keyConf);
+			bool prevOk = MeasureShift(_tabPrevRe, _tabPrevIm, _tabPrevPxPerCell, _tabPrevEnergy,
+				curTabRe!, curTabIm!, curTabPxPerCell, curTabEnergy, out float prevMoveX, out float prevMoveY, out float prevConf);
+
+			_tabPrevRe = curTabRe; _tabPrevIm = curTabIm; _tabPrevPxPerCell = curTabPxPerCell; _tabPrevEnergy = curTabEnergy;
+			float maxTabStepPx = wideTab.Roi.Width * 0.34f;
+			float nextPx = _curPlayerX, nextPy = _curPlayerY;
+
+			if (keyOk && keyConf >= 0.26f)
 			{
-				int hits = CountTabOverlapHits(wideTab, tabPlayerSx, tabPlayerSy, sc);
-				if (hits > bestHits)
+				float distPx = MathF.Sqrt(keyMoveX * keyMoveX + keyMoveY * keyMoveY);
+				if (distPx <= maxTabStepPx)
 				{
-					bestHits = hits;
-					tabScaleToCorner = sc;
+					_lostOdomStreak = 0;
+					if (distPx >= 3.2f)
+					{
+						nextPx = _tabKeyPlayerX + (keyMoveX * _tabScaleToCorner) / _screenPxPerCanvasCell;
+						nextPy = _tabKeyPlayerY + (keyMoveY * _tabScaleToCorner) / _screenPxPerCanvasCell;
+						tabMoved = true;
+					}
+					else
+					{
+						tabStationary = true;
+					}
 				}
+			}
+			else if (prevOk && prevConf >= 0.32f)
+			{
+				float prevDistPx = MathF.Sqrt(prevMoveX * prevMoveX + prevMoveY * prevMoveY);
+				if (prevDistPx <= maxTabStepPx)
+				{
+					_lostOdomStreak = 0;
+					if (prevDistPx >= 3.0f)
+					{
+						nextPx = _curPlayerX + (prevMoveX * _tabScaleToCorner) / _screenPxPerCanvasCell;
+						nextPy = _curPlayerY + (prevMoveY * _tabScaleToCorner) / _screenPxPerCanvasCell;
+						tabMoved = true;
+					}
+					else
+					{
+						tabStationary = true;
+						_tabKeyRe = curTabRe; _tabKeyIm = curTabIm; _tabKeyPxPerCell = curTabPxPerCell; _tabKeyEnergy = curTabEnergy;
+						_tabKeyPlayerX = _curPlayerX; _tabKeyPlayerY = _curPlayerY;
+					}
+				}
+			}
+
+			if (tabMoved)
+			{
+				EnsureCanvasMargin(ref nextPx, ref nextPy);
+				_curPlayerX = nextPx;
+				_curPlayerY = nextPy;
+				AppendMosaicTrail(_curPlayerX, _curPlayerY);
+
+				float distFromKeyPx = MathF.Sqrt((_curPlayerX - _tabKeyPlayerX) * (_curPlayerX - _tabKeyPlayerX) +
+				                                 (_curPlayerY - _tabKeyPlayerY) * (_curPlayerY - _tabKeyPlayerY)) * _screenPxPerCanvasCell;
+				if (!keyOk || distFromKeyPx >= 18.0f)
+				{
+					_tabKeyRe = curTabRe; _tabKeyIm = curTabIm; _tabKeyPxPerCell = curTabPxPerCell; _tabKeyEnergy = curTabEnergy;
+					_tabKeyPlayerX = _curPlayerX; _tabKeyPlayerY = _curPlayerY;
+				}
+			}
+			else if (tabStationary)
+			{
+				_lastSourceLabel = "Tab地图";
+				_lastUpdatedUtc = DateTime.UtcNow;
+				_lastInputSource = MapCaptureSource.TabOverlay;
+				return true;
+			}
+		}
+		else
+		{
+			// First Tab frame (or Corner -> Tab switch): estimate Tab-to-Corner scale against existing Corner walls
+			if (!freshCanvas && _activePersistentPixels >= 300)
+			{
+				float[] testScales = { 0.86f, 0.94f, 1.00f, 1.07f, 1.15f };
+				int bestHits = -1;
+				foreach (float sc in testScales)
+				{
+					int hits = CountTabOverlapHits(wideTab, tabPlayerSx, tabPlayerSy, sc);
+					if (hits > bestHits)
+					{
+						bestHits = hits;
+						_tabScaleToCorner = sc;
+					}
+				}
+			}
+			if (curTabRe != null && curTabEnergy >= 10f)
+			{
+				_tabKeyRe = curTabRe; _tabKeyIm = curTabIm; _tabKeyPxPerCell = curTabPxPerCell; _tabKeyEnergy = curTabEnergy;
+				_tabKeyPlayerX = _curPlayerX; _tabKeyPlayerY = _curPlayerY;
+				_tabPrevRe = curTabRe; _tabPrevIm = curTabIm; _tabPrevPxPerCell = curTabPxPerCell; _tabPrevEnergy = curTabEnergy;
 			}
 		}
 
-		// Stamp Tab walls into persistent layer (and live overlay so the phone refreshes immediately!)
+		// Stamp Tab walls into persistent layer (and live overlay so full-zone outline accumulates continuously!)
 		Array.Clear(_liveKind);
-		float invCell = tabScaleToCorner / _screenPxPerCanvasCell;
+		float invCell = _tabScaleToCorner / _screenPxPerCanvasCell;
 		byte[]? kindArr = wideTab.EdgeKind;
 		for (int y = 0; y < wideTab.Height; y++)
 		{
@@ -342,8 +482,9 @@ internal sealed class CornerMapAccumulator
 		}
 
 		_stitchedFrames = Math.Max(_stitchedFrames + 1, 2);
-		_lastSourceLabel = "Tab补图";
+		_lastSourceLabel = wasTabActive ? "Tab地图" : "Tab补图";
 		_lastUpdatedUtc = DateTime.UtcNow;
+		_lastInputSource = MapCaptureSource.TabOverlay;
 		_liveMapVersion++;
 		return true;
 	}
@@ -443,6 +584,18 @@ internal sealed class CornerMapAccumulator
 	}
 
 	/// <summary>
+	/// Returns vector from current player position back to the zone's spawn origin (in screen pixels),
+	/// allowing orientation matching to anchor where the player ENTERED the map even after walking halfway across it!
+	/// </summary>
+	public (float DxScreen, float DyScreen)? GetSpawnOffsetScreen()
+	{
+		if (!_hasSpawnOrigin || _stitchedFrames == 0) return null;
+		float dx = (_spawnWorldX - WorldPlayerX) * _screenPxPerCanvasCell;
+		float dy = (_spawnWorldY - WorldPlayerY) * _screenPxPerCanvasCell;
+		return (dx, dy);
+	}
+
+	/// <summary>
 	/// Returns shift-invariant world trail points (unaffected by ShiftCanvas) so the full guide map stays 100% locked to the mosaic.
 	/// </summary>
 	public List<(float Wx, float Wy)> GetWorldTrailSnapshot()
@@ -486,9 +639,13 @@ internal sealed class CornerMapAccumulator
 		Reset();
 		_frameW = corner.GameFrameWidth;
 		_frameH = corner.GameFrameHeight;
-		_screenPxPerCanvasCell = MathF.Max(1.2f, corner.SourcePixelsPerCell);
+		_screenPxPerCanvasCell = MathF.Max(2.2f, MathF.Max(corner.SourcePixelsPerCell, _frameH / 440f));
 		_curPlayerX = CanvasSize * 0.5f;
 		_curPlayerY = CanvasSize * 0.5f;
+		_spawnWorldX = WorldPlayerX;
+		_spawnWorldY = WorldPlayerY;
+		_hasSpawnOrigin = true;
+		_lastInputSource = isTab ? MapCaptureSource.TabOverlay : MapCaptureSource.CornerMinimap;
 		_keyPlayerX = _curPlayerX;
 		_keyPlayerY = _curPlayerY;
 		_keyOdomRe = curRe;
@@ -519,6 +676,8 @@ internal sealed class CornerMapAccumulator
 			nextPy += shiftCy;
 			_keyPlayerX += shiftCx;
 			_keyPlayerY += shiftCy;
+			_tabKeyPlayerX += shiftCx;
+			_tabKeyPlayerY += shiftCy;
 		}
 	}
 
@@ -819,6 +978,65 @@ internal sealed class CornerMapAccumulator
 			QualityScore = Math.Clamp(active / 160f, 0f, 1.5f),
 			Icons = exportedIcons,
 		};
+	}
+
+	private static void BuildTabOdomSpectrum(
+		ExtractedWireframe wf,
+		out float[]? specRe, out float[]? specIm, out float pxPerCell, out float energy)
+	{
+		int n = OdomSize;
+		int halfN = n / 2;
+		float pcx = wf.GameFrameWidth * 0.50f;
+		float pcy = wf.GameFrameHeight * 0.48f;
+		float span = MathF.Max(wf.Roi.Width, wf.Roi.Height) * 0.88f;
+		pxPerCell = MathF.Max(3.2f, span / (n * 0.80f));
+
+		float scaleFactor = wf.GameFrameHeight / 1080f;
+		float centerMaskRadSq = (16f * scaleFactor) * (16f * scaleFactor);
+		float hannMaxR = n * 0.45f;
+
+		float[] grid = new float[n * n];
+		int count = 0;
+		for (int y = 0; y < wf.Height; y++)
+		{
+			float sy = wf.Roi.Y + y * wf.SourcePixelsPerCell;
+			float dsy = sy - pcy;
+			int gy = (int)MathF.Round(dsy / pxPerCell + halfN);
+			if (gy < 4 || gy >= n - 4) continue;
+			int row = y * wf.Width;
+			for (int x = 0; x < wf.Width; x++)
+			{
+				float e = wf.Edge[row + x];
+				if (e <= 0f) continue;
+				float sx = wf.Roi.X + x * wf.SourcePixelsPerCell;
+				float dsx = sx - pcx;
+				if (dsx * dsx + dsy * dsy <= centerMaskRadSq) continue;
+
+				int gx = (int)MathF.Round(dsx / pxPerCell + halfN);
+				if (gx < 4 || gx >= n - 4) continue;
+
+				float r = MathF.Sqrt((gx - halfN) * (gx - halfN) + (gy - halfN) * (gy - halfN));
+				float hann = r >= hannMaxR ? 0f : 0.5f * (1f + MathF.Cos(MathF.PI * r / hannMaxR));
+				float weighted = e * (0.18f + 0.82f * hann);
+
+				int idx = gy * n + gx;
+				if (weighted > grid[idx]) grid[idx] = weighted;
+				count++;
+			}
+		}
+
+		if (count < 24)
+		{
+			specRe = specIm = null; energy = 0f; return;
+		}
+
+		float[] blurred = SvgTemplateBuilder.GaussianBlur2D(grid, n, 1.15f);
+		float sumSq = 0f;
+		for (int i = 0; i < blurred.Length; i++) sumSq += blurred[i] * blurred[i];
+		energy = sumSq;
+		specRe = blurred;
+		specIm = new float[n * n];
+		Fft2D.Transform2D(specRe, specIm, n, inverse: false);
 	}
 
 	private static void BuildCornerOdomSpectrum(

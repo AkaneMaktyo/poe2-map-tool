@@ -61,6 +61,12 @@ internal sealed class MatchRequestOptions
 	/// used to eliminate wrong-mirror orientations whose walked path exits the template's walkable footprint.
 	/// </summary>
 	public IReadOnlyList<(float DxScreen, float DyScreen)>? WalkedTrailScreenOffsets { get; init; }
+	/// <summary>
+	/// Optional vector from current player position back to the zone's spawn origin (in screen pixels).
+	/// Projects where the player ENTERED the zone onto every orientation candidate to crush 180°/mirror ties
+	/// even when ZERO minimap icons are visible (walls-only full-outline mode)!
+	/// </summary>
+	public (float DxScreen, float DyScreen)? SpawnOffsetScreen { get; init; }
 }
 
 internal static class MapOrientationMatcher
@@ -1155,6 +1161,11 @@ internal static class MapOrientationMatcher
 		// Measure observed 4-fold rectilinear wall-grid moment (distinguishes 45° isometric dungeons from 0°/90° grids!)
 		ComputeObservedGridMoment(wf, yScale, out float obsCos4, out float obsGridStrength);
 
+		// Pre-sample up to 160 spread-out wall points for fast Macro Silhouette Outside-Void rejection on Top-4 FFT peaks!
+		var macroOutline = wf.ActiveEdgePixels >= 240
+			? SampleMacroOutlinePoints(wf, anchorWfX, anchorWfY, maxSamples: 160)
+			: null;
+
 		foreach (float svgUnitsPer1080Px in scales)
 		{
 			float svgUnitsPerSrcPx = svgUnitsPer1080Px * heightNorm;
@@ -1167,17 +1178,22 @@ internal static class MapOrientationMatcher
 				wf, n, anchorWfX, anchorWfY, cellToGrid, yScale,
 				out float[] edgeSpecRe, out float[] edgeSpecIm,
 				out float[] orientSpecRe, out float[] orientSpecIm,
-				out float posEnergy, out float obsGridSpan))
+				out float posEnergy, out float obsGridSpan,
+				out float[]? macroBlobRe, out float[]? macroBlobIm, out float macroBlobEnergy))
 			{
 				continue;
 			}
 
 			float gScale = n / 128f;
 			float minSpan = (wf.Source == MapCaptureSource.CornerMinimap ? 10f : 14f) * gScale;
-			if (obsGridSpan < minSpan || obsGridSpan > n * 0.94f || posEnergy < 10f)
+			if (obsGridSpan < minSpan || obsGridSpan > n * 0.98f || posEnergy < 10f)
 			{
 				continue;
 			}
+
+			float macroWeight = macroBlobRe != null
+				? Math.Clamp((obsGridSpan / n - 0.22f) / 0.34f, 0.0f, 0.55f)
+				: 0f;
 
 			var scaleResults = new OrientationCandidate[sliceCount];
 			Parallel.For(0, sliceCount, sIdx =>
@@ -1194,9 +1210,14 @@ internal static class MapOrientationMatcher
 					edgeSpecRe, edgeSpecIm,
 					orientSpecRe, orientSpecIm,
 					posEnergy,
+					macroBlobRe, macroBlobIm, macroBlobEnergy, macroWeight,
 					svgUnitsPer1080Px,
 					playerOffsetGridX,
 					playerOffsetGridY,
+					macroOutline,
+					cellToGrid,
+					gridPerScreenPx,
+					yScale,
 					options);
 
 				// 4-fold wall-grid parity consistency: when BOTH the SVG template and in-game walls form a clear rectilinear grid
@@ -1208,14 +1229,6 @@ internal static class MapOrientationMatcher
 					// Subtle tie-breaker favoring FlipH+135° (PoE2's native isometric camera orientation on poe2way SVGs)
 					float isoPrior = (parityAlign >= 0.25f && slice.Orientation.FlipHorizontal && slice.Orientation.SliderDegrees == 135) ? 0.012f : 0f;
 					cand = cand with { Score = cand.Score + parityDelta + isoPrior };
-				}
-
-				// Trajectory Chirality Verification: penalize mirrored candidates whose real walked path exits the walkable zone!
-				if (options.WalkedTrailScreenOffsets is { Count: >= 4 } trailPts)
-				{
-					float trailIn = EvaluateTrailContainment(trailPts, slice, cand.PlayerGridX, cand.PlayerGridY, gridPerScreenPx, yScale);
-					float trailDelta = trailIn >= 0.80f ? 0.09f : (trailIn < 0.55f ? -0.24f : 0f);
-					cand = cand with { Score = cand.Score + trailDelta };
 				}
 
 				scaleResults[sIdx] = cand;
@@ -1273,8 +1286,15 @@ internal static class MapOrientationMatcher
 		out float[] orientSpecRe,
 		out float[] orientSpecIm,
 		out float posEnergy,
-		out float obsGridSpan)
+		out float obsGridSpan,
+		out float[]? macroBlobSpecRe,
+		out float[]? macroBlobSpecIm,
+		out float macroBlobEnergy)
 	{
+		macroBlobSpecRe = null;
+		macroBlobSpecIm = null;
+		macroBlobEnergy = 0f;
+
 		int total = n * n;
 		float[] obsEdge = new float[total];
 		float[] obsU = new float[total];
@@ -1325,6 +1345,8 @@ internal static class MapOrientationMatcher
 		}
 
 		obsGridSpan = Math.Max(maxGx - minGx + 1, maxGy - minGy + 1);
+		bool wantMacroVoid = obsGridSpan >= n * 0.24f && count >= 100;
+		float[]? posWallsOnly = wantMacroVoid ? new float[total] : null;
 		posEnergy = 0f;
 		for (int i = 0; i < total; i++)
 		{
@@ -1333,6 +1355,7 @@ internal static class MapOrientationMatcher
 			{
 				float eNorm = MathF.Min(1f, w);
 				obsEdge[i] = eNorm;
+				if (posWallsOnly != null) posWallsOnly[i] = eNorm;
 				float u = obsU[i] / w;
 				float v = obsV[i] / w;
 				float mag = MathF.Sqrt(u * u + v * v);
@@ -1390,7 +1413,56 @@ internal static class MapOrientationMatcher
 		orientSpecRe = obsU;
 		orientSpecIm = obsV;
 		Fft2D.Transform2D(orientSpecRe, orientSpecIm, n, inverse: false);
+
+		// Zero-bias Outside-Void Wall Spectrum (positive walls only, correlated against outside-void penalty field!)
+		if (posWallsOnly != null && posEnergy >= 25f)
+		{
+			macroBlobEnergy = posEnergy;
+			macroBlobSpecRe = posWallsOnly;
+			macroBlobSpecIm = new float[total];
+			Fft2D.Transform2D(macroBlobSpecRe, macroBlobSpecIm, n, inverse: false);
+		}
+
 		return true;
+	}
+
+	private static List<(float Dx, float Dy)> SampleMacroOutlinePoints(
+		ExtractedWireframe wf, float anchorWfX, float anchorWfY, int maxSamples)
+	{
+		var pts = new List<(float Dx, float Dy)>(maxSamples);
+		int stride = wf.ActiveEdgePixels > maxSamples
+			? Math.Max(1, (int)MathF.Ceiling(MathF.Sqrt((float)wf.ActiveEdgePixels / maxSamples)))
+			: 1;
+		for (int y = 0; y < wf.Height; y += stride)
+		{
+			int row = y * wf.Width;
+			for (int x = 0; x < wf.Width; x += stride)
+			{
+				if (wf.Edge[row + x] <= 0f) continue;
+				pts.Add((x - anchorWfX, y - anchorWfY));
+			}
+		}
+		return pts;
+	}
+
+	private static float EvaluateMacroOutlineContainment(
+		List<(float Dx, float Dy)> macroOutline,
+		OrientedTemplateSlice slice,
+		float anchorGridX, float anchorGridY,
+		float cellToGrid, float yScale)
+	{
+		int n = slice.GridSize;
+		int inside = 0;
+		for (int i = 0; i < macroOutline.Count; i++)
+		{
+			int gx = (int)MathF.Round(anchorGridX + macroOutline[i].Dx * cellToGrid);
+			int gy = (int)MathF.Round(anchorGridY + macroOutline[i].Dy * cellToGrid * yScale);
+			if ((uint)gx < (uint)n && (uint)gy < (uint)n && slice.DilatedWalkableMask[gy * n + gx] != 0)
+			{
+				inside++;
+			}
+		}
+		return macroOutline.Count > 0 ? (float)inside / macroOutline.Count : 1f;
 	}
 
 	private static OrientationCandidate CorrelateSlice(
@@ -1398,9 +1470,14 @@ internal static class MapOrientationMatcher
 		float[] obsEdgeRe, float[] obsEdgeIm,
 		float[] obsOrientRe, float[] obsOrientIm,
 		float posEnergy,
+		float[]? macroBlobRe, float[]? macroBlobIm, float macroBlobEnergy, float macroWeight,
 		float scale,
 		float playerOffsetGridX,
 		float playerOffsetGridY,
+		List<(float Dx, float Dy)>? macroOutline,
+		float cellToGrid,
+		float gridPerScreenPx,
+		float yScale,
 		MatchRequestOptions options)
 	{
 		int n = slice.GridSize;
@@ -1415,62 +1492,212 @@ internal static class MapOrientationMatcher
 		float[] orientCorrIm = new float[total];
 		Fft2D.CrossCorrelateSpectral(slice.OrientSpecRe, slice.OrientSpecIm, obsOrientRe, obsOrientIm, orientCorrRe, orientCorrIm, n);
 
-		float invEnergy = 1f / MathF.Max(1f, posEnergy);
-		float bestScore = float.NegativeInfinity;
-		float bestOrientOverlap = 0f;
-		float bestEdgeOverlap = 0f;
-		float bestPx = halfN, bestPy = halfN;
-		bool bestWalkable = false, bestNearEntrance = false;
+		float[]? macroCorrRe = null;
+		float invMacroE = 0f;
+		bool useMacro = macroBlobRe != null && macroBlobIm != null && macroBlobEnergy >= 25f && macroWeight > 0.01f;
+		if (useMacro)
+		{
+			macroCorrRe = new float[total];
+			float[] macroCorrIm = new float[total];
+			Fft2D.CrossCorrelateSpectral(slice.SignedWalkSpecRe, slice.SignedWalkSpecIm, macroBlobRe!, macroBlobIm!, macroCorrRe, macroCorrIm, n);
+			invMacroE = 1f / macroBlobEnergy;
+		}
 
+		float invEnergy = 1f / MathF.Max(1f, posEnergy);
 		int margin = Math.Max(6, n / 12);
-		float entranceRadiusSq = (n * 0.14f) * (n * 0.14f);
+		float entranceRadiusSq = (n * 0.15f) * (n * 0.15f);
+		bool hasMacroOrPrior =
+			useMacro ||
+			(macroOutline != null && macroOutline.Count >= 35) ||
+			options.SpawnOffsetScreen.HasValue ||
+			options.UseEntrancePrior ||
+			(options.WalkedTrailScreenOffsets is { Count: >= 4 });
+
+		if (!hasMacroOrPrior)
+		{
+			// Fast single-pass peak path when no macro silhouette or spawn/trail priors apply
+			float bestScore = float.NegativeInfinity;
+			float bestOrientOverlap = 0f, bestEdgeOverlap = 0f;
+			float bestPx = halfN, bestPy = halfN;
+			bool bestWalkable = false;
+
+			for (int py = margin; py < n - margin; py++)
+			{
+				int ty = (py - halfN + n) & (n - 1);
+				int corrRow = ty * n, tplRow = py * n;
+				for (int px = margin; px < n - margin; px++)
+				{
+					int tx = (px - halfN + n) & (n - 1);
+					int cIdx = corrRow + tx;
+					float edgeOv = edgeCorrRe[cIdx] * invEnergy;
+					if (edgeOv < 0.04f) continue;
+
+					float orientOv = orientCorrRe[cIdx] * invEnergy;
+					float locNorm = 1f / (0.90f + 0.32f * slice.LocalEnergy[tplRow + px]);
+					float score = (0.64f * orientOv + 0.36f * edgeOv) * locNorm;
+
+					int playerGridX = Math.Clamp((int)MathF.Round(px + playerOffsetGridX), 0, n - 1);
+					int playerGridY = Math.Clamp((int)MathF.Round(py + playerOffsetGridY), 0, n - 1);
+					bool walkable = IsWalkableNear(slice.WalkableMask, n, playerGridX, playerGridY);
+					score += walkable ? 0.04f : -0.08f;
+
+					if (score > bestScore)
+					{
+						bestScore = score;
+						bestOrientOverlap = orientOv;
+						bestEdgeOverlap = edgeOv;
+						bestPx = Math.Clamp(px + playerOffsetGridX, 2f, n - 3f);
+						bestPy = Math.Clamp(py + playerOffsetGridY, 2f, n - 3f);
+						bestWalkable = walkable;
+					}
+				}
+			}
+
+			return new OrientationCandidate(
+				slice.Orientation, bestScore, bestOrientOverlap, bestEdgeOverlap,
+				scale, bestPx, bestPy, bestWalkable, false);
+		}
+
+		// Macro-Silhouette + Spawn-Origin + Trail Multi-Peak Re-Scoring Path:
+		// Extracts Top-4 spatially distinct FFT peaks so a slightly noisy local wall peak can't beat the true global silhouette+spawn peak!
+		float[] scoreMap = new float[total];
+		Array.Fill(scoreMap, float.NegativeInfinity);
+		float maxRaw = float.NegativeInfinity;
 
 		for (int py = margin; py < n - margin; py++)
 		{
 			int ty = (py - halfN + n) & (n - 1);
-			int corrRow = ty * n;
-			int tplRow = py * n;
-
+			int corrRow = ty * n, tplRow = py * n;
 			for (int px = margin; px < n - margin; px++)
 			{
 				int tx = (px - halfN + n) & (n - 1);
 				int cIdx = corrRow + tx;
-				int tIdx = tplRow + px;
-
 				float edgeOv = edgeCorrRe[cIdx] * invEnergy;
 				if (edgeOv < 0.04f) continue;
 
 				float orientOv = orientCorrRe[cIdx] * invEnergy;
-				float locNorm = 1f / (0.90f + 0.32f * slice.LocalEnergy[tIdx]);
-				float score = (0.64f * orientOv + 0.36f * edgeOv) * locNorm;
-
+				float locNorm = 1f / (0.90f + 0.32f * slice.LocalEnergy[tplRow + px]);
+				float fineSc = (0.64f * orientOv + 0.36f * edgeOv) * locNorm;
+				float sc = fineSc;
+				if (useMacro)
+				{
+					// voidPenalty in [-1.0, 0.0]: ~0 when walls fit inside dilated footprint, strongly negative when poking into void!
+					float voidPenalty = MathF.Min(0f, macroCorrRe![cIdx] * invMacroE);
+					if (voidPenalty < -0.45f) continue;
+					sc += macroWeight * voidPenalty;
+				}
 				int playerGridX = Math.Clamp((int)MathF.Round(px + playerOffsetGridX), 0, n - 1);
 				int playerGridY = Math.Clamp((int)MathF.Round(py + playerOffsetGridY), 0, n - 1);
-				bool walkable = IsWalkableNear(slice.WalkableMask, n, playerGridX, playerGridY);
-				score += walkable ? 0.04f : -0.08f;
+				sc += IsWalkableNear(slice.WalkableMask, n, playerGridX, playerGridY) ? 0.04f : -0.08f;
+				scoreMap[tplRow + px] = sc;
+				if (sc > maxRaw) maxRaw = sc;
+			}
+		}
 
-				bool nearEntrance = false;
-				if (options.UseEntrancePrior && slice.Markers.Count > 0)
-				{
-					score += ComputeEntranceBonus(slice.Markers, playerGridX, playerGridY, entranceRadiusSq, options.PreviousZoneName, out nearEntrance);
-				}
+		if (float.IsNegativeInfinity(maxRaw))
+		{
+			return new OrientationCandidate(slice.Orientation, float.NegativeInfinity, 0f, 0f, scale, halfN, halfN, false, false);
+		}
 
-				if (score > bestScore)
+		int gScale = Math.Max(1, n / 128);
+		int nmsRadSq = (10 * gScale) * (10 * gScale);
+		var peaks = new List<(int X, int Y, float Sc)>(4);
+		float minPeakFloor = maxRaw - 0.16f;
+
+		for (int k = 0; k < 4; k++)
+		{
+			float pkV = minPeakFloor;
+			int pkX = -1, pkY = -1;
+			for (int py = margin; py < n - margin; py++)
+			{
+				int row = py * n;
+				for (int px = margin; px < n - margin; px++)
 				{
-					bestScore = score;
-					bestOrientOverlap = orientOv;
-					bestEdgeOverlap = edgeOv;
-					bestPx = Math.Clamp(px + playerOffsetGridX, 2f, n - 3f);
-					bestPy = Math.Clamp(py + playerOffsetGridY, 2f, n - 3f);
-					bestWalkable = walkable;
-					bestNearEntrance = nearEntrance;
+					float v = scoreMap[row + px];
+					if (v <= pkV) continue;
+					bool near = false;
+					for (int e = 0; e < peaks.Count; e++)
+					{
+						int dx = px - peaks[e].X, dy = py - peaks[e].Y;
+						if (dx * dx + dy * dy < nmsRadSq) { near = true; break; }
+					}
+					if (!near) { pkV = v; pkX = px; pkY = py; }
 				}
+			}
+			if (pkX < 0) break;
+			peaks.Add((pkX, pkY, pkV));
+		}
+
+		float bestFinalScore = float.NegativeInfinity;
+		float bestOrient = 0f, bestEdge = 0f;
+		float bestPlayerX = halfN, bestPlayerY = halfN;
+		bool bestWalk = false, bestEnt = false;
+
+		foreach (var pk in peaks)
+		{
+			float sc = pk.Sc;
+			float pGx = Math.Clamp(pk.X + playerOffsetGridX, 2f, n - 3f);
+			float pGy = Math.Clamp(pk.Y + playerOffsetGridY, 2f, n - 3f);
+			int pGxI = Math.Clamp((int)MathF.Round(pGx), 0, n - 1);
+			int pGyI = Math.Clamp((int)MathF.Round(pGy), 0, n - 1);
+			bool walkable = IsWalkableNear(slice.WalkableMask, n, pGxI, pGyI);
+
+			// 1. Macro Revealed-Outline Silhouette Containment (penalty-only so shrunken scales NEVER gain artificial bonus!)
+			if (macroOutline != null && macroOutline.Count >= 35)
+			{
+				float inRatio = EvaluateMacroOutlineContainment(macroOutline, slice, pk.X, pk.Y, cellToGrid, yScale);
+				if (inRatio < 0.82f)
+				{
+					sc -= MathF.Min(0.18f, (0.82f - inRatio) * 0.55f);
+				}
+			}
+
+			// 2. Spawn-Origin Entrance Disambiguation (breaks 180° & mirror symmetry on walls-only full-outline maps!)
+			bool nearEntrance = false;
+			if ((options.SpawnOffsetScreen.HasValue || options.UseEntrancePrior) && slice.Markers.Count > 0)
+			{
+				float spawnGx = pGx;
+				float spawnGy = pGy;
+				if (options.SpawnOffsetScreen.HasValue)
+				{
+					spawnGx += options.SpawnOffsetScreen.Value.DxScreen * gridPerScreenPx;
+					spawnGy += options.SpawnOffsetScreen.Value.DyScreen * yScale * gridPerScreenPx;
+				}
+				int spX = Math.Clamp((int)MathF.Round(spawnGx), 0, n - 1);
+				int spY = Math.Clamp((int)MathF.Round(spawnGy), 0, n - 1);
+				float entBonus = ComputeEntranceBonus(slice.Markers, spX, spY, entranceRadiusSq, options.PreviousZoneName, out nearEntrance);
+				sc += entBonus;
+				if (options.UseEntrancePrior && !nearEntrance)
+				{
+					// Mild penalty if standing right at spawn yet projected far away from ALL zone entrances
+					sc -= 0.05f;
+				}
+			}
+
+			// 3. Walked-Trail Containment Verification
+			if (options.WalkedTrailScreenOffsets is { Count: >= 4 } trailPts)
+			{
+				float trailIn = EvaluateTrailContainment(trailPts, slice, pGx, pGy, gridPerScreenPx, yScale);
+				if (trailIn >= 0.82f) sc += 0.08f;
+				else if (trailIn < 0.56f) sc -= 0.24f;
+			}
+
+			if (sc > bestFinalScore)
+			{
+				int cIdx = (((pk.Y - halfN + n) & (n - 1)) * n) + ((pk.X - halfN + n) & (n - 1));
+				bestFinalScore = sc;
+				bestEdge = edgeCorrRe[cIdx] * invEnergy;
+				bestOrient = orientCorrRe[cIdx] * invEnergy;
+				bestPlayerX = pGx;
+				bestPlayerY = pGy;
+				bestWalk = walkable;
+				bestEnt = nearEntrance;
 			}
 		}
 
 		return new OrientationCandidate(
-			slice.Orientation, bestScore, bestOrientOverlap, bestEdgeOverlap,
-			scale, bestPx, bestPy, bestWalkable, bestNearEntrance);
+			slice.Orientation, bestFinalScore, bestOrient, bestEdge,
+			scale, bestPlayerX, bestPlayerY, bestWalk, bestEnt);
 	}
 
 	private static bool IsWalkableNear(byte[] mask, int n, int x, int y)
@@ -1514,7 +1741,7 @@ internal static class MapOrientationMatcher
 			                    previousZoneName!.Contains(m.ResolvedTitle, StringComparison.OrdinalIgnoreCase) ||
 			                    m.RawTitle.Contains(previousZoneName!, StringComparison.OrdinalIgnoreCase));
 
-			float bonus = (matchesPrev ? 0.12f : 0.06f) * falloff;
+			float bonus = (matchesPrev ? 0.22f : 0.10f) * falloff;
 			if (bonus > bestBonus) { bestBonus = bonus; nearEntrance = true; }
 		}
 		return bestBonus;

@@ -628,14 +628,19 @@ internal sealed class AutoAlignController : IDisposable
 				}
 
 				List<(float DxScreen, float DyScreen)> trailOffsets;
+				(float DxScreen, float DyScreen)? spawnOff;
 				lock (_cornerAccSync)
 				{
 					trailOffsets = _cornerAccumulator.GetRelativeTrailScreenOffsets();
+					spawnOff = _cornerAccumulator.GetSpawnOffsetScreen();
 				}
+
+				bool nearSpawn = useEntrancePrior ||
+					(spawnOff.HasValue && (spawnOff.Value.DxScreen * spawnOff.Value.DxScreen + spawnOff.Value.DyScreen * spawnOff.Value.DyScreen) <= 95f * 95f);
 
 				var opts = new MatchRequestOptions
 				{
-					UseEntrancePrior = useEntrancePrior,
+					UseEntrancePrior = nearSpawn,
 					PreviousZoneName = previousZoneName,
 					CalibratedTabScale = CalibratedTabScale,
 					CalibratedCornerScale = CalibratedCornerScale,
@@ -643,9 +648,10 @@ internal sealed class AutoAlignController : IDisposable
 					Isometric45Only = true,
 					ApplyIsometricUnsquash = true,
 					WalkedTrailScreenOffsets = trailOffsets,
+					SpawnOffsetScreen = spawnOff,
 				};
 
-				// Corner-First + Multi-Frame Corner Mosaic Stitching (with Tab-Flash Sync):
+				// Corner-First + Multi-Frame Unified Mosaic Stitching (supports continuous Tab-open & Corner handoff!):
 				ExtractedFrameBundle bundle = MinimapExtractor.ExtractAll(frame.Bgra, frame.Width, frame.Height, frame.ExclusionRects);
 				if (bundle.CornerMinimapExclusive)
 				{
@@ -664,24 +670,47 @@ internal sealed class AutoAlignController : IDisposable
 							Isometric45Only = true,
 							ApplyIsometricUnsquash = true,
 							WalkedTrailScreenOffsets = _cornerAccumulator.GetRelativeTrailScreenOffsets(),
+							SpawnOffsetScreen = _cornerAccumulator.GetSpawnOffsetScreen(),
 						};
 					}
 					if (mosaicExport != null) LiveMosaicUpdated?.Invoke(mosaicExport);
 					return MapOrientationMatcher.MatchSingleWireframe(cornerInput, template, opts);
 				}
 
-				// User opened Tab -> also sync Tab wireframe into real-map mosaic!
-				if (bundle.WideTab.ActiveEdgePixels >= 220)
+				// User has Tab open -> continuously stitch half/full-zone Tab outline via Tab visual odometry!
+				if (bundle.WideTab.ActiveEdgePixels >= 140)
 				{
 					LiveMosaicExport? tabExport = null;
+					ExtractedWireframe? stitchedTabWf = null;
 					lock (_cornerAccSync)
 					{
 						if (_cornerAccumulator.IntegrateTabSnapshot(bundle.WideTab))
 						{
 							tabExport = _cornerAccumulator.ExportCompanionLiveMap();
+							opts = new MatchRequestOptions
+							{
+								UseEntrancePrior = opts.UseEntrancePrior,
+								PreviousZoneName = opts.PreviousZoneName,
+								CalibratedTabScale = opts.CalibratedTabScale,
+								CalibratedCornerScale = opts.CalibratedCornerScale,
+								Isometric45Only = true,
+								ApplyIsometricUnsquash = true,
+								WalkedTrailScreenOffsets = _cornerAccumulator.GetRelativeTrailScreenOffsets(),
+								SpawnOffsetScreen = _cornerAccumulator.GetSpawnOffsetScreen(),
+							};
+							// If stitched multi-frame Tab canvas captured notably MORE of the zone than 1 single cropped Tab frame, match the fuller silhouette!
+							if (_cornerAccumulator.ActivePixelCount >= bundle.WideTab.ActiveEdgePixels * 1.15f &&
+							    _cornerAccumulator.ActivePixelCount >= 400)
+							{
+								stitchedTabWf = _cornerAccumulator.ExportCurrentStitchedWireframe();
+							}
 						}
 					}
 					if (tabExport != null) LiveMosaicUpdated?.Invoke(tabExport);
+					if (stitchedTabWf != null && stitchedTabWf.ActiveEdgePixels >= bundle.WideTab.ActiveEdgePixels)
+					{
+						return MapOrientationMatcher.MatchSingleWireframe(stitchedTabWf, template, opts);
+					}
 				}
 
 				return MapOrientationMatcher.MatchFullFrame(
@@ -822,7 +851,7 @@ internal sealed class AutoAlignController : IDisposable
 							_cornerAccumulator.AddAndBuild(bundle.Corner);
 							consecutiveTabOnlyTicks = 0;
 						}
-						else if (bundle.WideTab.ActiveEdgePixels >= 220)
+						else if (bundle.WideTab.ActiveEdgePixels >= 140)
 						{
 							tabJustSynced = _cornerAccumulator.IntegrateTabSnapshot(bundle.WideTab);
 							consecutiveTabOnlyTicks++;
@@ -855,7 +884,8 @@ internal sealed class AutoAlignController : IDisposable
 							(_lastRefinePixels < 1100 && activePx >= 1100) ||
 							(_lastRefinePixels < 2200 && activePx >= 2200) ||
 							(_lastRefinePixels < 3800 && activePx >= 3800) ||
-							(_lastRefinePixels < 6000 && activePx >= 6000);
+							(_lastRefinePixels < 6000 && activePx >= 6000) ||
+							(_lastRefinePixels < 9000 && activePx >= 9000);
 						bool hitNewIcon = iconCnt > _lastRefineIcons && iconCnt >= 2 && activePx >= 300;
 						bool currentIsNonIso = Math.Abs(((activeOri.SliderDegrees % 90) + 90) % 90 - 45) > 2;
 
@@ -863,10 +893,12 @@ internal sealed class AutoAlignController : IDisposable
 						{
 							ExtractedWireframe? stitchedWf;
 							List<(float DxScreen, float DyScreen)> trailOffsets;
+							(float DxScreen, float DyScreen)? spawnOff;
 							lock (_cornerAccSync)
 							{
 								stitchedWf = _cornerAccumulator.ExportCurrentStitchedWireframe();
 								trailOffsets = _cornerAccumulator.GetRelativeTrailScreenOffsets();
+								spawnOff = _cornerAccumulator.GetSpawnOffsetScreen();
 							}
 							_lastRefinePixels = activePx;
 							_lastRefineIcons = iconCnt;
@@ -883,11 +915,12 @@ internal sealed class AutoAlignController : IDisposable
 									Isometric45Only = true,
 									ApplyIsometricUnsquash = true,
 									WalkedTrailScreenOffsets = trailOffsets,
+									SpawnOffsetScreen = spawnOff,
 								};
 								var rRes = MapOrientationMatcher.MatchSingleWireframe(stitchedWf, template, rOpts);
 								if (rRes.Status != AlignMatchStatus.NoMapDetected && rRes.RankedCandidates.Count > 0)
 								{
-									// Multi-room mosaic has vastly more geometric evidence than an early 1-room guess!
+									// Multi-room / full-zone stitched outline has vastly more geometric evidence than an early spawn guess!
 									bool multiRoomAuthority =
 										activePx >= Math.Max(1600, _lockedActivePixels * 2) &&
 										rRes.Best.Orientation != activeOri &&
@@ -905,9 +938,9 @@ internal sealed class AutoAlignController : IDisposable
 						}
 					}
 
-					// 3. Single-Source-of-Truth Guide Map Position Sync:
-					//    Drive the full guide map's player dot & trail directly from the stitched pixel minimap
-					//    (+ full-mosaic global registration onto the locked 2.5D slice) so both maps stay 100% locked together!
+					// 3. Unified Single-Source-of-Truth Guide Map Position Sync:
+					//    Both Tab-open continuous odometry AND Corner minimap odometry feed _cornerAccumulator seamlessly
+					//    and drive the full 2.5D guide map's player dot & trail without mode-switch glitches!
 					PlayerLocationSnapshot? snap = null;
 					if (template != null)
 					{
@@ -920,7 +953,7 @@ internal sealed class AutoAlignController : IDisposable
 							snap = _playerTracker.SeedMosaicAnchorFromAlignment(
 								template, refined, mosaicEpoch, mosaicWx, mosaicWy, activePx >= 35);
 						}
-						else if (activePx >= 35 && (bundle.CornerMinimapExclusive || consecutiveTabOnlyTicks <= 2))
+						else if (activePx >= 35)
 						{
 							snap = _playerTracker.SyncFromStitchedMosaic(
 								template,
@@ -939,11 +972,10 @@ internal sealed class AutoAlignController : IDisposable
 								CalibratedTabScale,
 								forceRelocalize: forceReloc,
 								applyIsoUnsquash: true,
-								tabJustSynced: tabJustSynced);
+								tabJustSynced: tabJustSynced && consecutiveTabOnlyTicks == 1);
 						}
 						else
 						{
-							// Continuous Tab-open walking (>= 3 ticks without Corner): track directly on Tab with 2.5D unsquash
 							snap = _playerTracker.TrackFrame(
 								frame.Bgra, frame.Width, frame.Height,
 								template, effectiveOri,

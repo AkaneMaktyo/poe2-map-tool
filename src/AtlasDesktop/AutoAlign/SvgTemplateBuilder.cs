@@ -93,6 +93,8 @@ internal sealed class OrientedTemplateSlice
 	public required float[] EdgeSpecIm { get; init; }
 	public required float[] OrientSpecRe { get; init; }
 	public required float[] OrientSpecIm { get; init; }
+	public required float[] SignedWalkSpecRe { get; init; }
+	public required float[] SignedWalkSpecIm { get; init; }
 	public required float[] LocalEnergy { get; init; }
 	public required List<TemplateMarker> Markers { get; init; }
 	/// <summary>
@@ -364,6 +366,17 @@ internal static class SvgTemplateBuilder
 		Array.Copy(vField, orientSpecIm, total);
 		Fft2D.Transform2D(orientSpecRe, orientSpecIm, n, inverse: false);
 
+		// Zero-bias Outside-Void Macro-Silhouette Penalty Field (0 inside dilated walkable footprint, -1 in outside void).
+		// Crushes wrong orientations/mirrors whose revealed corridors poke into void WITHOUT rewarding shrunken scales!
+		float[] outsideVoid = new float[total];
+		for (int i = 0; i < total; i++)
+		{
+			outsideVoid[i] = dilatedWalk[i] != 0 ? 0.0f : -1.0f;
+		}
+		float[] signedWalkSpecRe = GaussianBlur2D(outsideVoid, n, n == 256 ? 1.8f : 1.1f);
+		float[] signedWalkSpecIm = new float[total];
+		Fft2D.Transform2D(signedWalkSpecRe, signedWalkSpecIm, n, inverse: false);
+
 		float s4 = flipH ? -baseSin4 : baseSin4;
 		float cos4A = (float)Math.Cos(4.0 * rad);
 		float sin4A = (float)Math.Sin(4.0 * rad);
@@ -384,6 +397,8 @@ internal static class SvgTemplateBuilder
 			EdgeSpecIm = edgeSpecIm,
 			OrientSpecRe = orientSpecRe,
 			OrientSpecIm = orientSpecIm,
+			SignedWalkSpecRe = signedWalkSpecRe,
+			SignedWalkSpecIm = signedWalkSpecIm,
 			LocalEnergy = energy,
 			Markers = markers,
 			GridMomentCos4 = rotCos4,

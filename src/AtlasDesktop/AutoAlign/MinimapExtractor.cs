@@ -599,13 +599,13 @@ internal static class MinimapExtractor
 				if (r > b + 6f) continue;
 
 				// 3. Real PoE2 minimap border signature (empirically calibrated from real PoE2 screenshots!):
-				//    (a) Pale steel-blue / periwinkle-gray thin wall line (kind=1): B > G >= R, B - R in [9..78], crisp positive local ridge!
+				//    (a) Pale steel-blue / dimmed fog-revealed blue-gray thin wall line (kind=1): B > G >= R, B - R in [6..78], crisp positive local ridge!
 				//    (b) Crisp vivid cyan river/water shoreline (kind=2): R<=95, G in [115..160], B in [145..208], sharp ridge!
 				float score = 0f;
 				byte kind = 0;
 				if (b >= 68f && bMinusR >= 9f && bMinusR <= 78f && bMinusG >= 4f && hpB >= 10f && hpL >= 8f)
 				{
-					// Favor subtle steel-blue map lines (B-R ~ 15..45) over harsh neon blue 3D lighting
+					// Favor subtle steel-blue map lines (B-R ~ 12..52) over harsh neon blue 3D lighting
 					float hueFit = bMinusR <= 52f ? 1.0f : 0.72f;
 					score = (hpB * 0.65f + MathF.Max(0f, hpCool) * 0.90f + MathF.Min(32f, bMinusR) * 0.45f) * hueFit;
 					kind = 1;
@@ -626,6 +626,11 @@ internal static class MinimapExtractor
 
 		if (maxRidge < 15f)
 		{
+			if (source == MapCaptureSource.TabOverlay)
+			{
+				var customFallback = TryExtractCustomColorThinLines(bgra, frameW, frameH, roi, step, w, h, excluded, source, roiIcons);
+				if (customFallback != null) return customFallback;
+			}
 			return Empty(source, roi, frameW, frameH, roiIcons);
 		}
 
@@ -786,6 +791,15 @@ internal static class MinimapExtractor
 			}).ToList();
 		}
 
+		if (source == MapCaptureSource.TabOverlay && activeCount < 110)
+		{
+			var customFallback = TryExtractCustomColorThinLines(bgra, frameW, frameH, roi, step, w, h, excluded, source, insideIcons);
+			if (customFallback != null && customFallback.ActiveEdgePixels > activeCount + 60)
+			{
+				return customFallback;
+			}
+		}
+
 		if (activeCount < 20 && insideIcons.Count < 2)
 		{
 			return Empty(source, roi, frameW, frameH, insideIcons);
@@ -814,6 +828,250 @@ internal static class MinimapExtractor
 			CentroidY = centroidY,
 			QualityScore = quality,
 			Icons = insideIcons,
+		};
+	}
+
+	/// <summary>
+	/// Adaptive color-agnostic thin-line extractor for custom-colored or neutral white/gray revealed map outlines:
+	/// Only triggers when default steel-blue extraction finds few pixels. Requires razor-sharp 1-2px ridge cross-sections
+	/// with consistent narrow color bucket forming long low-fill connected curves (rejects 3D terrain, fire spells, &amp; quest text).
+	/// </summary>
+	private static ExtractedWireframe? TryExtractCustomColorThinLines(
+		byte[] bgra, int frameW, int frameH, PixelRect roi, float step, int w, int h,
+		byte[] excluded, MapCaptureSource source, List<DetectedMinimapIcon> roiIcons)
+	{
+		if (source != MapCaptureSource.TabOverlay || w < 16 || h < 16) return null;
+
+		int total = w * h;
+		float[] chR = new float[total];
+		float[] chG = new float[total];
+		float[] chB = new float[total];
+		float[] chL = new float[total];
+		float[] chMax = new float[total];
+
+		bool boxSample = step >= 1.45f;
+		int rightQuestCutSx = (int)(frameW * 0.79f);
+		int bottomHudCutSy = (int)(frameH * 0.80f);
+
+		for (int y = 0; y < h; y++)
+		{
+			int sy0 = roi.Y + (int)(y * step);
+			int sy1 = boxSample ? Math.Min(frameH - 1, sy0 + 1) : sy0;
+			int row = y * w;
+			for (int x = 0; x < w; x++)
+			{
+				int sx0 = roi.X + (int)(x * step);
+				int idx = row + x;
+				if (excluded[idx] != 0 || sx0 >= rightQuestCutSx || sy0 >= bottomHudCutSy)
+				{
+					continue;
+				}
+				float r, g, b;
+				if (boxSample)
+				{
+					int sx1 = Math.Min(frameW - 1, sx0 + 1);
+					int p00 = (sy0 * frameW + sx0) * 4;
+					int p10 = (sy0 * frameW + sx1) * 4;
+					int p01 = (sy1 * frameW + sx0) * 4;
+					int p11 = (sy1 * frameW + sx1) * 4;
+					// Pick brightest max-channel pixel in 2x2 block so thin 1px custom-colored lines survive downsampling
+					int bestP = p00;
+					int bestV = Math.Max(bgra[p00], Math.Max(bgra[p00 + 1], bgra[p00 + 2]));
+					int v10 = Math.Max(bgra[p10], Math.Max(bgra[p10 + 1], bgra[p10 + 2])); if (v10 > bestV) { bestV = v10; bestP = p10; }
+					int v01 = Math.Max(bgra[p01], Math.Max(bgra[p01 + 1], bgra[p01 + 2])); if (v01 > bestV) { bestV = v01; bestP = p01; }
+					int v11 = Math.Max(bgra[p11], Math.Max(bgra[p11 + 1], bgra[p11 + 2])); if (v11 > bestV) { bestP = p11; }
+					b = bgra[bestP]; g = bgra[bestP + 1]; r = bgra[bestP + 2];
+				}
+				else
+				{
+					int p = (sy0 * frameW + sx0) * 4;
+					b = bgra[p]; g = bgra[p + 1]; r = bgra[p + 2];
+				}
+				chR[idx] = r; chG[idx] = g; chB[idx] = b;
+				chL[idx] = 0.299f * r + 0.587f * g + 0.114f * b;
+				chMax[idx] = MathF.Max(r, MathF.Max(g, b));
+			}
+		}
+
+		float[] bgR = BoxMean(chR, w, h, 4);
+		float[] bgG = BoxMean(chG, w, h, 4);
+		float[] bgB = BoxMean(chB, w, h, 4);
+		float[] bgL = BoxMean(chL, w, h, 4);
+
+		// Compute sharp positive color-contrast impulse & quantize into non-blue custom outline color buckets
+		// (default steel-blue & dim blue-gray are already handled cleanly by Pass 1 with full puddle suppression!):
+		// 0=White/Gray, 1=Green, 2=Cyan, 3=Purple/Magenta, 4=Yellow/Gold
+		float[] impulse = new float[total];
+		byte[] bucket = new byte[total];
+		int[] bucketCounts = new int[5];
+
+		for (int y = 4; y < h - 4; y++)
+		{
+			int row = y * w;
+			for (int x = 4; x < w - 4; x++)
+			{
+				int idx = row + x;
+				if (excluded[idx] != 0 || bgL[idx] > 165f) continue;
+
+				float r = chR[idx], g = chG[idx], b = chB[idx], l = chL[idx];
+				float dr = r - bgR[idx], dg = g - bgG[idx], db = b - bgB[idx], dl = l - bgL[idx];
+				float maxCh = chMax[idx];
+				float minCh = MathF.Min(r, MathF.Min(g, b));
+				float satSpan = maxCh - minCh;
+				float peakDelta = MathF.Max(dl, MathF.Max(dr, MathF.Max(dg, db)));
+				if (maxCh < 120f || peakDelta < 26f) continue;
+
+				byte bk;
+				if (satSpan <= 18f)
+				{
+					if (l < 140f || dl < 28f) continue;
+					bk = 0; // Neutral bright white/gray contour
+				}
+				else if (g >= r + 24f && g >= b + 18f) bk = 1; // Green
+				else if (b >= r + 24f && g >= r + 20f && MathF.Abs(b - g) <= 32f) bk = 2; // Cyan
+				else if (r >= g + 26f && b >= g + 26f) bk = 3; // Purple / Magenta
+				else if (r >= b + 32f && g >= b + 28f && MathF.Abs(r - g) <= 30f) bk = 4; // Yellow / Gold
+				else continue; // Skip pure blue (handled in Pass 1) & red/orange (fire spells / blood)
+
+				impulse[idx] = peakDelta;
+				bucket[idx] = (byte)(bk + 1);
+				bucketCounts[bk]++;
+			}
+		}
+
+		// Pick the single strongest color bucket that has enough candidate pixels to form a real map outline
+		int bestBk = -1, bestBkCnt = 100;
+		for (int b = 0; b < 5; b++)
+		{
+			if (bucketCounts[b] > bestBkCnt) { bestBkCnt = bucketCounts[b]; bestBk = b; }
+		}
+		if (bestBk < 0) return null;
+
+		byte targetBk = (byte)(bestBk + 1);
+		byte[] binary = new byte[total];
+		float[] gx = new float[total];
+		float[] gy = new float[total];
+		float[] gradMag = new float[total];
+		float maxImp = 0f;
+
+		for (int y = 4; y < h - 4; y++)
+		{
+			int row = y * w;
+			for (int x = 4; x < w - 4; x++)
+			{
+				int idx = row + x;
+				if (bucket[idx] != targetBk) continue;
+				float c = impulse[idx];
+				float m = chMax[idx];
+				// Strict 1-2px thin-line cross-section check on RAW channel brightness:
+				// peak must drop cleanly by >= 26 on BOTH sides within 2-3px (100% rejects puddle/cliff step edges & 3D noise!)
+				bool thinH = c >= impulse[idx - 1] && c >= impulse[idx + 1] &&
+				             m > MathF.Min(chMax[idx - 2], chMax[idx - 3]) + 26f &&
+				             m > MathF.Min(chMax[idx + 2], chMax[idx + 3]) + 26f;
+				bool thinV = c >= impulse[idx - w] && c >= impulse[idx + w] &&
+				             m > MathF.Min(chMax[idx - 2 * w], chMax[idx - 3 * w]) + 26f &&
+				             m > MathF.Min(chMax[idx + 2 * w], chMax[idx + 3 * w]) + 26f;
+				bool thinD1 = c >= impulse[idx - w - 1] && c >= impulse[idx + w + 1] &&
+				              m > MathF.Min(chMax[idx - 2 * w - 2], chMax[idx - 3 * w - 3]) + 26f &&
+				              m > MathF.Min(chMax[idx + 2 * w + 2], chMax[idx + 3 * w + 3]) + 26f;
+				bool thinD2 = c >= impulse[idx - w + 1] && c >= impulse[idx + w - 1] &&
+				              m > MathF.Min(chMax[idx - 2 * w + 2], chMax[idx - 3 * w + 3]) + 26f &&
+				              m > MathF.Min(chMax[idx + 2 * w - 2], chMax[idx + 3 * w - 3]) + 26f;
+				if (!(thinH || thinV || thinD1 || thinD2)) continue;
+
+				binary[idx] = 1;
+				if (c > maxImp) maxImp = c;
+				float sX = -chL[idx - w - 1] + chL[idx - w + 1] - 2f * chL[idx - 1] + 2f * chL[idx + 1] - chL[idx + w - 1] + chL[idx + w + 1];
+				float sY = -chL[idx - w - 1] - 2f * chL[idx - w] - chL[idx - w + 1] + chL[idx + w - 1] + 2f * chL[idx + w] + chL[idx + w + 1];
+				gx[idx] = sX; gy[idx] = sY; gradMag[idx] = MathF.Sqrt(sX * sX + sY * sY);
+			}
+		}
+
+		if (maxImp < 26f) return null;
+
+		int[] visited = new int[total];
+		var queue = new Queue<int>(256);
+		var compPixels = new List<int>(256);
+		float[] finalEdge = new float[total];
+		byte[] finalKind = new byte[total];
+		float[] finalU = new float[total];
+		float[] finalV = new float[total];
+		int activeCount = 0, keptComponents = 0, maxSpan = 0;
+		double sumX = 0, sumY = 0, sumW = 0;
+
+		for (int i = 0; i < total; i++)
+		{
+			if (binary[i] == 0 || visited[i] != 0) continue;
+			compPixels.Clear(); queue.Clear();
+			queue.Enqueue(i); visited[i] = 1;
+			int minCx = w, maxCx = 0, minCy = h, maxCy = 0;
+			while (queue.Count > 0)
+			{
+				int cur = queue.Dequeue();
+				compPixels.Add(cur);
+				int cx = cur % w, cy = cur / w;
+				if (cx < minCx) minCx = cx; if (cx > maxCx) maxCx = cx;
+				if (cy < minCy) minCy = cy; if (cy > maxCy) maxCy = cy;
+				for (int dy = -2; dy <= 2; dy++)
+				{
+					int ny = cy + dy; if ((uint)ny >= (uint)h) continue;
+					int nrow = ny * w;
+					for (int dx = -2; dx <= 2; dx++)
+					{
+						if (dx == 0 && dy == 0) continue;
+						int nx = cx + dx; if ((uint)nx >= (uint)w) continue;
+						int nIdx = nrow + nx;
+						if (binary[nIdx] != 0 && visited[nIdx] == 0) { visited[nIdx] = 1; queue.Enqueue(nIdx); }
+					}
+				}
+			}
+
+			int bw = maxCx - minCx + 1, bh = maxCy - minCy + 1;
+			int span = Math.Max(bw, bh);
+			float fill = (float)compPixels.Count / Math.Max(1, bw * bh);
+			// Strict thin-contour gate: long curves with low bounding-box fill (eliminates 3D foliage, text rows, and spell blobs!)
+			if (compPixels.Count < 22 || span < 20) continue;
+			if (bh <= 24 && bw >= bh * 2.2f && fill > 0.12f) continue;
+			if (fill > 0.22f) continue;
+
+			keptComponents++;
+			if (span > maxSpan) maxSpan = span;
+			foreach (int p in compPixels)
+			{
+				float strength = Math.Clamp(impulse[p] / MathF.Max(32f, maxImp * 0.65f), 0.40f, 1.0f);
+				finalEdge[p] = strength;
+				finalKind[p] = 1;
+				ComputeLocalTangent(binary, w, h, p % w, p / w, gx[p], gy[p], gradMag[p], out float u, out float v);
+				finalU[p] = u * strength;
+				finalV[p] = v * strength;
+				activeCount++;
+				sumX += (p % w) * strength;
+				sumY += (p / w) * strength;
+				sumW += strength;
+			}
+		}
+
+		if (activeCount < 130 || keptComponents < 1 || maxSpan < 34) return null;
+
+		return new ExtractedWireframe
+		{
+			Source = source,
+			Roi = roi,
+			Width = w,
+			Height = h,
+			SourcePixelsPerCell = step,
+			GameFrameWidth = frameW,
+			GameFrameHeight = frameH,
+			Edge = finalEdge,
+			EdgeKind = finalKind,
+			OrientU = finalU,
+			OrientV = finalV,
+			ActiveEdgePixels = activeCount,
+			ConnectedComponentCount = keptComponents,
+			CentroidX = sumW > 1e-6 ? (float)(sumX / sumW) : w * 0.5f,
+			CentroidY = sumW > 1e-6 ? (float)(sumY / sumW) : h * 0.5f,
+			QualityScore = Math.Clamp(activeCount / 360f, 0f, 1.5f),
+			Icons = roiIcons,
 		};
 	}
 

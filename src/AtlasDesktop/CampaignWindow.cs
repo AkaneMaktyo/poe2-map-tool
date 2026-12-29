@@ -1843,6 +1843,24 @@ public class CampaignWindow : Window, IComponentConnector, IStyleConnector
 						_autoAlign.NotifyManualOrientationChanged(GetCurrentTaskSvgFullPath(), orient, GetMarkerTextForCurrentMode, GetSelfWindowHandles);
 					}
 					break;
+				case "rot90":
+					if (ChapterMap != null)
+					{
+						double newDeg = ((ChapterMap.RotationDegrees + 90.0 + 540.0) % 360.0) - 180.0;
+						MapOrientation orient = new MapOrientation(ChapterMap.FlipHorizontal, newDeg);
+						ApplyMapOrientation(orient);
+						_autoAlign.NotifyManualOrientationChanged(GetCurrentTaskSvgFullPath(), orient, GetMarkerTextForCurrentMode, GetSelfWindowHandles);
+					}
+					break;
+				case "rot180":
+					if (ChapterMap != null)
+					{
+						double newDeg = ((ChapterMap.RotationDegrees + 180.0 + 540.0) % 360.0) - 180.0;
+						MapOrientation orient = new MapOrientation(ChapterMap.FlipHorizontal, newDeg);
+						ApplyMapOrientation(orient);
+						_autoAlign.NotifyManualOrientationChanged(GetCurrentTaskSvgFullPath(), orient, GetMarkerTextForCurrentMode, GetSelfWindowHandles);
+					}
+					break;
 				case "fliph":
 					if (ChapterMap != null)
 					{

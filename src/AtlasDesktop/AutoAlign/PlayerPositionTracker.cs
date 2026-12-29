@@ -611,6 +611,8 @@ internal sealed class PlayerPositionTracker
 		float[] edgeCorrIm = new float[total];
 		float[] orientCorrRe = new float[total];
 		float[] orientCorrIm = new float[total];
+		float[] macroCorrRe = new float[total];
+		float[] macroCorrIm = new float[total];
 		float[] scoreMap = new float[total];
 		int margin = Math.Max(6, n / 12);
 
@@ -624,15 +626,27 @@ internal sealed class PlayerPositionTracker
 				out float[] obsEdgeRe, out float[] obsEdgeIm,
 				out float[] obsOrientRe, out float[] obsOrientIm,
 				out float posEnergy, out float span,
-				yScale, fineRotRad))
+				yScale, fineRotRad,
+				buildMacroBlob: true,
+				out float[]? macroBlobRe, out float[]? macroBlobIm, out float macroBlobEnergy))
 			{
 				continue;
 			}
 
-			if (span < 8f * gridScale || span > n * 0.95f || posEnergy < 9f) continue;
+			if (span < 8f * gridScale || span > n * 0.98f || posEnergy < 9f) continue;
 
 			Fft2D.CrossCorrelateSpectral(slice.EdgeSpecRe, slice.EdgeSpecIm, obsEdgeRe, obsEdgeIm, edgeCorrRe, edgeCorrIm, n);
 			Fft2D.CrossCorrelateSpectral(slice.OrientSpecRe, slice.OrientSpecIm, obsOrientRe, obsOrientIm, orientCorrRe, orientCorrIm, n);
+
+			float macroWeight = (macroBlobRe != null && macroBlobIm != null && macroBlobEnergy >= 25f)
+				? Math.Clamp((span / n - 0.22f) / 0.34f, 0.0f, 0.52f)
+				: 0f;
+			bool useMacro = macroWeight > 0.01f;
+			float invMacroE = useMacro ? 1f / macroBlobEnergy : 0f;
+			if (useMacro)
+			{
+				Fft2D.CrossCorrelateSpectral(slice.SignedWalkSpecRe, slice.SignedWalkSpecIm, macroBlobRe!, macroBlobIm!, macroCorrRe, macroCorrIm, n);
+			}
 
 			float invE = 1f / MathF.Max(1f, posEnergy);
 			Array.Fill(scoreMap, float.NegativeInfinity);
@@ -654,7 +668,14 @@ internal sealed class PlayerPositionTracker
 
 					float orientOv = orientCorrRe[cIdx] * invE;
 					float locNorm = 1f / (0.90f + 0.32f * slice.LocalEnergy[tplRow + px]);
-					float sc = (0.64f * orientOv + 0.36f * edgeOv) * locNorm;
+					float fineSc = (0.64f * orientOv + 0.36f * edgeOv) * locNorm;
+					float sc = fineSc;
+					if (useMacro)
+					{
+						float voidPenalty = MathF.Min(0f, macroCorrRe[cIdx] * invMacroE);
+						if (voidPenalty < -0.45f) continue;
+						sc += macroWeight * voidPenalty;
+					}
 					sc += IsWalkableNear(slice.WalkableMask, n, px, py) ? 0.045f : -0.10f;
 					scoreMap[tplRow + px] = sc;
 					sumAll += sc;
@@ -1737,7 +1758,8 @@ internal sealed class PlayerPositionTracker
 				wf, playerScreenX, playerScreenY, n, gridPerScreenPx,
 				out float[] obsEdgeRe, out float[] obsEdgeIm,
 				out float[] obsOrientRe, out float[] obsOrientIm,
-				out float posEnergy, out float span, yScale, fineRotRad))
+				out float posEnergy, out float span, yScale, fineRotRad,
+				buildMacroBlob: false, out _, out _, out _))
 			{
 				continue;
 			}
@@ -1866,9 +1888,17 @@ internal sealed class PlayerPositionTracker
 		out float[] edgeSpecRe, out float[] edgeSpecIm,
 		out float[] orientSpecRe, out float[] orientSpecIm,
 		out float posEnergy, out float obsGridSpan,
-		float yScale = 1f,
-		float fineRotRad = 0f)
+		float yScale,
+		float fineRotRad,
+		bool buildMacroBlob,
+		out float[]? macroBlobSpecRe,
+		out float[]? macroBlobSpecIm,
+		out float macroBlobEnergy)
 	{
+		macroBlobSpecRe = null;
+		macroBlobSpecIm = null;
+		macroBlobEnergy = 0f;
+
 		int total = n * n;
 		float[] obsEdge = new float[total];
 		float[] obsU = new float[total];
@@ -1942,6 +1972,8 @@ internal sealed class PlayerPositionTracker
 		}
 
 		obsGridSpan = Math.Max(maxGx - minGx + 1, maxGy - minGy + 1);
+		bool wantMacroVoid = buildMacroBlob && obsGridSpan >= n * 0.24f && count >= 100;
+		float[]? posWallsOnly = wantMacroVoid ? new float[total] : null;
 		posEnergy = 0f;
 		for (int i = 0; i < total; i++)
 		{
@@ -1950,6 +1982,7 @@ internal sealed class PlayerPositionTracker
 			{
 				float en = MathF.Min(1f, w);
 				obsEdge[i] = en;
+				if (posWallsOnly != null) posWallsOnly[i] = en;
 				float u = obsU[i] / w, v = obsV[i] / w;
 				float mag = MathF.Sqrt(u * u + v * v);
 				if (mag > 0.15f) { obsU[i] = (u / mag) * en; obsV[i] = (v / mag) * en; }
@@ -1991,6 +2024,15 @@ internal sealed class PlayerPositionTracker
 		orientSpecRe = obsU;
 		orientSpecIm = obsV;
 		Fft2D.Transform2D(orientSpecRe, orientSpecIm, n, inverse: false);
+
+		if (posWallsOnly != null && posEnergy >= 25f)
+		{
+			macroBlobEnergy = posEnergy;
+			macroBlobSpecRe = posWallsOnly;
+			macroBlobSpecIm = new float[total];
+			Fft2D.Transform2D(macroBlobSpecRe, macroBlobSpecIm, n, inverse: false);
+		}
+
 		return true;
 	}
 

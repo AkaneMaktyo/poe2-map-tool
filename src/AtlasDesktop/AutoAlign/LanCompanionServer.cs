@@ -369,7 +369,7 @@ internal sealed class LanCompanionServer : IDisposable
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="theme-color" content="#0d1318" />
-<title>PoE2 实时真地图副屏</title>
+<title>PoE2 剧情攻略副屏</title>
 <style>
   :root {
     --bg: #0d1318;
@@ -412,16 +412,16 @@ internal sealed class LanCompanionServer : IDisposable
     font-size: 12px; color: var(--gold); background: #232016;
     border: 1px solid #6b5829; border-radius: 7px; padding: 4px 8px; white-space: nowrap; flex-shrink: 0;
   }
-  .stage { position: relative; flex: 1; overflow: hidden; background: radial-gradient(circle at 50% 48%, #131e28, #090e13); }
+  .stage { position: relative; flex: 1; overflow: hidden; background: radial-gradient(circle at 50% 48%, #141f29, #090e13); }
   #mapCanvas { display: block; width: 100%; height: 100%; }
   .empty-tip {
     position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
-    text-align: center; padding: 24px; color: var(--muted); font-size: 14px; line-height: 1.8;
+    text-align: center; padding: 24px; color: var(--muted); font-size: 15px; line-height: 1.85;
     white-space: pre-line; pointer-events: none;
   }
   .hud-left {
     position: absolute; left: 10px; top: 10px; display: flex; flex-direction: column; gap: 6px;
-    pointer-events: none; max-width: 56%;
+    pointer-events: none; max-width: 78%;
   }
   .hud-pill {
     background: rgba(14,22,29,0.86); border: 1px solid var(--border);
@@ -430,23 +430,6 @@ internal sealed class LanCompanionServer : IDisposable
   }
   .hud-pill.gold {
     border-color: rgba(235,201,116,0.48); color: #f6df9e; background: rgba(34,28,15,0.88);
-  }
-  .pip-card {
-    position: absolute; right: 10px; top: 10px;
-    width: min(36vw, 178px); height: min(36vw, 178px);
-    min-width: 118px; min-height: 118px;
-    background: rgba(13,20,27,0.92);
-    border: 1.5px solid rgba(235,201,116,0.48);
-    border-radius: 12px; overflow: hidden;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.52);
-    display: none; cursor: pointer; z-index: 6;
-  }
-  .pip-card canvas { display: block; width: 100%; height: 100%; }
-  .pip-tag {
-    position: absolute; left: 6px; bottom: 5px; right: 6px;
-    font-size: 10px; font-weight: 600; color: #f2dda0;
-    background: rgba(12,18,24,0.78); border-radius: 5px; padding: 2px 6px;
-    text-align: center; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .controls {
     display: flex; align-items: center; justify-content: space-between; gap: 6px;
@@ -485,27 +468,22 @@ internal sealed class LanCompanionServer : IDisposable
   <div class="stage" id="stage">
     <canvas id="mapCanvas"></canvas>
     <div class="hud-left">
-      <div class="hud-pill" id="playerBadge" style="display:none;">实时真地图</div>
+      <div class="hud-pill" id="playerBadge" style="display:none;">定位中...</div>
       <div class="hud-pill gold" id="targetBadge" style="display:none;">↗ 方向指引</div>
     </div>
-    <div class="pip-card" id="pipCard" title="点击切换主副视图">
-      <canvas id="pipCanvas"></canvas>
-      <div class="pip-tag" id="pipTag">攻略罗盘 · 点此放大</div>
-    </div>
-    <div class="empty-tip" id="emptyTip">等待读取游戏右上角小地图...</div>
+    <div class="empty-tip" id="emptyTip">当前小节暂无预设攻略图</div>
   </div>
 
   <div class="controls">
     <div class="btn-group">
-      <button id="btnView" class="active" onclick="toggleViewMode()">真地图</button>
       <button class="primary" onclick="sendCmd('align')">校准方向</button>
-      <button id="btnCand" onclick="sendCmd('cycle')" disabled>换候选</button>
-      <button id="btnTrack" onclick="sendCmd('toggle-track')">追踪</button>
-      <button onclick="sendCmd('rot45')">+45°</button>
+      <button onclick="sendCmd('rot180')">掉头180°</button>
       <button onclick="sendCmd('fliph')">镜像</button>
+      <button id="btnCand" onclick="sendCmd('cycle')" disabled>换候选</button>
+      <button onclick="sendCmd('rot90')">+90°</button>
     </div>
     <div class="btn-group">
-      <button id="btnFollow" class="active" onclick="toggleFollow()">居中</button>
+      <button id="btnFollow" onclick="toggleFollow()">居中</button>
       <button onclick="resetView()">复位</button>
     </div>
   </div>
@@ -514,9 +492,6 @@ internal sealed class LanCompanionServer : IDisposable
 <script>
 const canvas = document.getElementById('mapCanvas');
 const ctx = canvas.getContext('2d');
-const pipCard = document.getElementById('pipCard');
-const pipCanvas = document.getElementById('pipCanvas');
-const pipCtx = pipCanvas.getContext('2d');
 const stage = document.getElementById('stage');
 
 let state = null;
@@ -525,19 +500,9 @@ let loadedMapFile = null;
 let path2d = null;
 const iconImages = new Map();
 
-let liveMap = null;
-let loadedLiveVersion = 0;
-let fetchingLiveMap = false;
-let renderedLiveVersion = -1;
-const liveOffscreen = document.createElement('canvas');
-liveOffscreen.width = 640;
-liveOffscreen.height = 640;
-const liveOffCtx = liveOffscreen.getContext('2d');
-
-let viewMode = 'real'; // 'real' = stitched real map main + 2.5D guide PiP, 'guide' = 2.5D guide main + real PiP
 let userZoom = 1.0;
 let panX = 0, panY = 0;
-let followPlayer = true;
+let followPlayer = false;
 let lastPollOk = false;
 
 // Pointer pinch-zoom & drag state
@@ -552,22 +517,9 @@ function resizeCanvas() {
   canvas.width = Math.max(1, Math.round(r.width * dpr));
   canvas.height = Math.max(1, Math.round(r.height * dpr));
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const pr = pipCard.getBoundingClientRect();
-  if (pr.width > 0 && pr.height > 0) {
-    pipCanvas.width = Math.max(1, Math.round(pr.width * dpr));
-    pipCanvas.height = Math.max(1, Math.round(pr.height * dpr));
-    pipCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
   render();
 }
 window.addEventListener('resize', resizeCanvas);
-
-pipCard.addEventListener('pointerdown', e => { e.stopPropagation(); });
-pipCard.addEventListener('click', e => {
-  e.stopPropagation();
-  toggleViewMode();
-});
 
 stage.addEventListener('pointerdown', e => {
   stage.setPointerCapture(e.pointerId);
@@ -593,7 +545,7 @@ stage.addEventListener('pointermove', e => {
   } else if (pointers.size === 2 && pinchStartDist > 10) {
     const pts = [...pointers.values()];
     const d = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-    userZoom = Math.max(0.55, Math.min(5.0, pinchStartZoom * (d / pinchStartDist)));
+    userZoom = Math.max(0.55, Math.min(4.8, pinchStartZoom * (d / pinchStartDist)));
     render();
   }
 });
@@ -610,74 +562,23 @@ stage.addEventListener('pointerup', endPtr);
 stage.addEventListener('pointercancel', endPtr);
 stage.addEventListener('wheel', e => {
   e.preventDefault();
-  userZoom = Math.max(0.55, Math.min(5.0, userZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+  userZoom = Math.max(0.55, Math.min(4.8, userZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
   render();
 }, { passive: false });
 
 function resetView() {
-  userZoom = 1.0; panX = 0; panY = 0;
-  followPlayer = (viewMode === 'real');
-  document.getElementById('btnFollow').classList.toggle('active', followPlayer);
+  userZoom = 1.0; panX = 0; panY = 0; followPlayer = false;
+  document.getElementById('btnFollow').classList.remove('active');
   render();
 }
 function toggleFollow() {
   followPlayer = !followPlayer;
   document.getElementById('btnFollow').classList.toggle('active', followPlayer);
-  if (followPlayer) { panX = 0; panY = 0; }
+  if (followPlayer) {
+    panX = 0; panY = 0;
+    if (userZoom < 1.35) userZoom = 1.45;
+  }
   render();
-}
-function toggleViewMode() {
-  if (!state || !state.hasMap || !geom || !path2d) {
-    viewMode = 'real';
-  } else {
-    viewMode = (viewMode === 'real') ? 'guide' : 'real';
-  }
-  updateViewButton();
-  updateHudBadges();
-  resetView();
-}
-function updateViewButton() {
-  const btn = document.getElementById('btnView');
-  if (viewMode === 'real') {
-    btn.textContent = '真地图';
-    btn.classList.add('active');
-  } else {
-    btn.textContent = '攻略图';
-    btn.classList.remove('active');
-  }
-}
-function updateHudBadges() {
-  if (!state) return;
-  const pb = document.getElementById('playerBadge');
-  const tb = document.getElementById('targetBadge');
-  if (viewMode === 'guide' && state.hasMap) {
-    if (state.player) {
-      pb.style.display = 'block';
-      const src = state.player.source || '拼图联动';
-      pb.textContent = `完整图坐标 · ${src} ${state.player.confidence}%`;
-    } else if (state.livePlayer && state.livePlayer.activePixels >= 8) {
-      pb.style.display = 'block';
-      pb.textContent = `正在用右图校准完整图坐标...`;
-    } else {
-      pb.style.display = 'none';
-    }
-  } else if (state.livePlayer && state.livePlayer.activePixels >= 8) {
-    pb.style.display = 'block';
-    const tag = state.hasMap ? '实时真地图' : '实时真地图 · 无攻略图';
-    pb.textContent = `${tag} · ${state.livePlayer.source} · ${state.livePlayer.stitchedFrames}帧`;
-  } else if (state.player) {
-    pb.style.display = 'block';
-    pb.textContent = `完整图坐标 · ${state.player.source || '定位'} ${state.player.confidence}%`;
-  } else {
-    pb.style.display = 'none';
-  }
-
-  if (state.hasMap && state.targetLabel && typeof state.targetBearingRad === 'number') {
-    tb.style.display = 'block';
-    tb.textContent = `↗ ${state.targetLabel}`;
-  } else {
-    tb.style.display = 'none';
-  }
 }
 
 async function sendCmd(cmd) {
@@ -685,45 +586,6 @@ async function sendCmd(cmd) {
     await fetch('/api/cmd/' + encodeURIComponent(cmd), { method: 'POST' });
     setTimeout(pollState, 160);
   } catch {}
-}
-
-function decodeLiveWallsToOffscreen(lm) {
-  if (!lm || !lm.packedWallsBase64 || lm.version === renderedLiveVersion) return;
-  const w = lm.width || 640;
-  const h = lm.height || 640;
-  if (liveOffscreen.width !== w || liveOffscreen.height !== h) {
-    liveOffscreen.width = w;
-    liveOffscreen.height = h;
-  }
-  const imgData = liveOffCtx.createImageData(w, h);
-  const d = imgData.data;
-
-  const bin = atob(lm.packedWallsBase64);
-  const len = bin.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-  const dv = new DataView(bytes.buffer);
-
-  for (let i = 0; i + 3 < len; i += 4) {
-    const x = dv.getUint16(i, true);
-    const yk = dv.getUint16(i + 2, true);
-    const y = yk >> 2;
-    const kind = yk & 3;
-    if (x >= w || y >= h) continue;
-    const idx = (y * w + x) * 4;
-    if (kind === 3) {
-      // Bright live current-frame wall around player
-      d[idx] = 224; d[idx + 1] = 244; d[idx + 2] = 255; d[idx + 3] = 255;
-    } else if (kind === 2) {
-      // Vivid cyan water / river shoreline
-      d[idx] = 56; d[idx + 1] = 198; d[idx + 2] = 248; d[idx + 3] = 245;
-    } else {
-      // Historical stitched steel-blue wall
-      d[idx] = 132; d[idx + 1] = 176; d[idx + 2] = 212; d[idx + 3] = 218;
-    }
-  }
-  liveOffCtx.putImageData(imgData, 0, 0);
-  renderedLiveVersion = lm.version;
 }
 
 // Transform canonical SVG point (x, y) into 2.5D isometric screen coordinates
@@ -739,173 +601,31 @@ function svgToScreen(x, y, vb, flipH, flipV, deg, isoY, baseScale, offX, offY) {
   return [rx * baseScale + offX, ry * baseScale + offY];
 }
 
-function drawRealMap(targetCtx, W, H, isPip) {
-  targetCtx.clearRect(0, 0, W, H);
-  if (!liveMap || liveMap.activePixels < 8) return false;
-  decodeLiveWallsToOffscreen(liveMap);
+function render() {
+  const r = stage.getBoundingClientRect();
+  const W = r.width, H = r.height;
+  ctx.clearRect(0, 0, W, H);
 
-  const mw = liveMap.width || 640;
-  const mh = liveMap.height || 640;
-  const baseScale = isPip
-    ? Math.min(W, H) / 210
-    : (Math.min(W, H) / 235) * userZoom;
-
-  let cx = liveMap.playerX;
-  let cy = liveMap.playerY;
-  let extraX = isPip ? 0 : panX;
-  let extraY = isPip ? 0 : panY;
-  if (!isPip && !followPlayer) {
-    cx = mw * 0.5;
-    cy = mh * 0.5;
-  }
-
-  const offX = W * 0.5 - cx * baseScale + extraX;
-  const offY = H * 0.5 - cy * baseScale + extraY;
-
-  // Subtle tactical grid
-  if (!isPip) {
-    const step = 32 * baseScale;
-    if (step >= 18) {
-      targetCtx.save();
-      targetCtx.strokeStyle = 'rgba(72, 108, 134, 0.11)';
-      targetCtx.lineWidth = 1;
-      const sx0 = ((offX % step) + step) % step;
-      const sy0 = ((offY % step) + step) % step;
-      targetCtx.beginPath();
-      for (let x = sx0; x < W; x += step) { targetCtx.moveTo(x, 0); targetCtx.lineTo(x, H); }
-      for (let y = sy0; y < H; y += step) { targetCtx.moveTo(0, y); targetCtx.lineTo(W, y); }
-      targetCtx.stroke();
-      targetCtx.restore();
-    }
-  }
-
-  // 1. Stitched real walls + live current-frame walls
-  targetCtx.save();
-  targetCtx.imageSmoothingEnabled = baseScale < 2.2;
-  targetCtx.drawImage(liveOffscreen, offX, offY, mw * baseScale, mh * baseScale);
-  targetCtx.restore();
-
-  // 2. Walked breadcrumb trail
-  if (liveMap.trail && liveMap.trail.length > 1) {
-    targetCtx.save();
-    targetCtx.beginPath();
-    for (let i = 0; i < liveMap.trail.length; i++) {
-      const tx = liveMap.trail[i][0] * baseScale + offX;
-      const ty = liveMap.trail[i][1] * baseScale + offY;
-      if (i === 0) targetCtx.moveTo(tx, ty); else targetCtx.lineTo(tx, ty);
-    }
-    targetCtx.strokeStyle = 'rgba(78, 240, 214, 0.56)';
-    targetCtx.lineWidth = isPip ? 1.8 : 2.8;
-    targetCtx.lineCap = 'round';
-    targetCtx.lineJoin = 'round';
-    targetCtx.stroke();
-    targetCtx.restore();
-  }
-
-  // 3. Real detected minimap icons (entrance / waypoint / checkpoint)
-  for (const ic of (liveMap.icons || [])) {
-    const ix = ic.x * baseScale + offX;
-    const iy = ic.y * baseScale + offY;
-    if (ix < -20 || ix > W + 20 || iy < -20 || iy > H + 20) continue;
-    targetCtx.save();
-    if (ic.kind === 'entrance') {
-      targetCtx.fillStyle = '#ff9838';
-      targetCtx.strokeStyle = '#1b0f05';
-      targetCtx.lineWidth = 1.6;
-      const r = isPip ? 4.5 : 7;
-      targetCtx.beginPath();
-      targetCtx.moveTo(ix, iy - r);
-      targetCtx.lineTo(ix + r, iy);
-      targetCtx.lineTo(ix, iy + r);
-      targetCtx.lineTo(ix - r, iy);
-      targetCtx.closePath();
-      targetCtx.fill();
-      targetCtx.stroke();
-    } else if (ic.kind === 'waypoint') {
-      targetCtx.fillStyle = '#38d8ff';
-      targetCtx.strokeStyle = '#071a24';
-      targetCtx.lineWidth = 1.6;
-      targetCtx.beginPath();
-      targetCtx.arc(ix, iy, isPip ? 4 : 6.5, 0, Math.PI * 2);
-      targetCtx.fill();
-      targetCtx.stroke();
+  const emptyTip = document.getElementById('emptyTip');
+  if (!state || !state.hasMap || !geom || !path2d) {
+    emptyTip.style.display = 'flex';
+    if (state && !state.hasMap && state.zoneTitle) {
+      emptyTip.textContent = `当前已进入「${state.zoneTitle}」\n原工具暂无此支线 / 城镇的预设攻略图\n返回剧情主图后会自动切回并恢复定位`;
     } else {
-      targetCtx.fillStyle = '#5eead4';
-      targetCtx.beginPath();
-      targetCtx.arc(ix, iy, isPip ? 3 : 4.5, 0, Math.PI * 2);
-      targetCtx.fill();
+      emptyTip.textContent = '当前小节暂无预设攻略图';
     }
-    targetCtx.restore();
+    return;
   }
-
-  // 4. Zero-drift pulsing player marker
-  const px = liveMap.playerX * baseScale + offX;
-  const py = liveMap.playerY * baseScale + offY;
-  const pulse = (Date.now() % 1500) / 1500;
-  const stale = liveMap.ageMs > 5000;
-
-  // Gold objective compass bearing arrow around player (main screen only)
-  if (!isPip && state && state.hasMap && typeof state.targetBearingRad === 'number') {
-    const rad = state.targetBearingRad;
-    const ringR = 46;
-    targetCtx.save();
-    targetCtx.translate(px, py);
-    targetCtx.beginPath();
-    targetCtx.arc(0, 0, ringR, 0, Math.PI * 2);
-    targetCtx.strokeStyle = 'rgba(235, 201, 116, 0.24)';
-    targetCtx.lineWidth = 1.4;
-    targetCtx.setLineDash([4, 5]);
-    targetCtx.stroke();
-    targetCtx.setLineDash([]);
-
-    targetCtx.rotate(rad);
-    targetCtx.beginPath();
-    targetCtx.moveTo(ringR + 13, 0);
-    targetCtx.lineTo(ringR - 3, -7.5);
-    targetCtx.lineTo(ringR + 1, 0);
-    targetCtx.lineTo(ringR - 3, 7.5);
-    targetCtx.closePath();
-    targetCtx.fillStyle = '#f5cf70';
-    targetCtx.fill();
-    targetCtx.strokeStyle = '#241a06';
-    targetCtx.lineWidth = 1.4;
-    targetCtx.stroke();
-    targetCtx.restore();
-  }
-
-  // Radar pulse
-  targetCtx.beginPath();
-  targetCtx.arc(px, py, (isPip ? 5 : 9) + pulse * (isPip ? 10 : 20), 0, Math.PI * 2);
-  targetCtx.strokeStyle = stale ? `rgba(235,201,116,${(1 - pulse) * 0.55})` : `rgba(82,255,226,${(1 - pulse) * 0.85})`;
-  targetCtx.lineWidth = isPip ? 1.5 : 2.4;
-  targetCtx.stroke();
-
-  // Core dot
-  targetCtx.beginPath();
-  targetCtx.arc(px, py, isPip ? 3.8 : 6.2, 0, Math.PI * 2);
-  targetCtx.fillStyle = stale ? '#f0cf78' : '#52ffe2';
-  targetCtx.fill();
-  targetCtx.strokeStyle = '#061318';
-  targetCtx.lineWidth = isPip ? 1.4 : 2.2;
-  targetCtx.stroke();
-
-  return true;
-}
-
-function drawGuideMap(targetCtx, W, H, isPip) {
-  targetCtx.clearRect(0, 0, W, H);
-  if (!state || !state.hasMap || !geom || !path2d) return false;
+  emptyTip.style.display = 'none';
 
   const vb = geom.viewBox;
   const isoY = state.isoSquashY || 0.78;
-  const zoom = isPip ? 1.0 : userZoom;
-  const fitScale = Math.min(W / vb[2], H / (vb[3] * Math.max(0.82, isoY))) * (isPip ? 0.88 : 0.92) * zoom;
+  const fitScale = Math.min(W / vb[2], H / (vb[3] * Math.max(0.82, isoY))) * 0.92 * userZoom;
   const cx = vb[0] + vb[2] * 0.5;
   const cy = vb[1] + vb[3] * 0.5;
 
-  let curPanX = isPip ? 0 : panX;
-  let curPanY = isPip ? 0 : panY;
-  if (!isPip && followPlayer && state.player) {
+  let curPanX = panX, curPanY = panY;
+  if (followPlayer && state.player) {
     const baseOffX = (W - vb[2] * fitScale) * 0.5 - vb[0] * fitScale;
     const baseOffY = (H - vb[3] * fitScale) * 0.5 - vb[1] * fitScale;
     const [psx, psy] = svgToScreen(state.player.svgX, state.player.svgY, vb, state.flipHorizontal, state.flipVertical, state.rotationDegrees, isoY, fitScale, baseOffX, baseOffY);
@@ -916,55 +636,55 @@ function drawGuideMap(targetCtx, W, H, isPip) {
   const offX = (W - vb[2] * fitScale) * 0.5 - vb[0] * fitScale + curPanX;
   const offY = (H - vb[3] * fitScale) * 0.5 - vb[1] * fitScale + curPanY;
 
-  // 1. 2.5D Isometric squashed terrain silhouette
-  targetCtx.save();
-  targetCtx.translate(offX, offY);
-  targetCtx.scale(fitScale, fitScale);
-  targetCtx.translate(cx, cy);
-  targetCtx.scale(1, isoY);
-  targetCtx.rotate(state.rotationDegrees * Math.PI / 180);
-  targetCtx.scale(state.flipHorizontal ? -1 : 1, state.flipVertical ? -1 : 1);
-  targetCtx.translate(-cx, -cy);
+  // 1. 2.5D Isometric terrain silhouette
+  ctx.save();
+  ctx.translate(offX, offY);
+  ctx.scale(fitScale, fitScale);
+  ctx.translate(cx, cy);
+  ctx.scale(1, isoY);
+  ctx.rotate(state.rotationDegrees * Math.PI / 180);
+  ctx.scale(state.flipHorizontal ? -1 : 1, state.flipVertical ? -1 : 1);
+  ctx.translate(-cx, -cy);
 
-  targetCtx.fillStyle = isPip ? '#2b343d' : '#31373b';
-  targetCtx.fill(path2d, 'evenodd');
-  targetCtx.strokeStyle = isPip ? '#b6c8d8' : '#c6ccd0';
-  targetCtx.lineWidth = Math.max(1.8, (isPip ? 3.2 : 2.2) / Math.max(0.25, fitScale));
-  targetCtx.stroke(path2d);
-  targetCtx.restore();
+  ctx.fillStyle = '#31373b';
+  ctx.fill(path2d, 'evenodd');
+  ctx.strokeStyle = '#c8ced2';
+  ctx.lineWidth = Math.max(1.8, 2.2 / Math.max(0.28, fitScale));
+  ctx.stroke(path2d);
+  ctx.restore();
 
-  // 2. Auxiliary player breadcrumb trail
+  // 2. Walked breadcrumb trail
   if (state.player && state.player.trail && state.player.trail.length > 1) {
-    targetCtx.save();
-    targetCtx.beginPath();
+    ctx.save();
+    ctx.beginPath();
     for (let i = 0; i < state.player.trail.length; i++) {
       const [tx, ty] = svgToScreen(state.player.trail[i][0], state.player.trail[i][1], vb, state.flipHorizontal, state.flipVertical, state.rotationDegrees, isoY, fitScale, offX, offY);
-      if (i === 0) targetCtx.moveTo(tx, ty); else targetCtx.lineTo(tx, ty);
+      if (i === 0) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
     }
-    targetCtx.strokeStyle = 'rgba(78, 232, 208, 0.52)';
-    targetCtx.lineWidth = isPip ? 1.6 : 2.8;
-    targetCtx.lineCap = 'round';
-    targetCtx.lineJoin = 'round';
-    targetCtx.stroke();
-    targetCtx.restore();
+    ctx.strokeStyle = 'rgba(78, 232, 208, 0.58)';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
   }
 
-  // 3. 100% upright non-squashed markers & labels
-  const mScale = Math.max(0.24, Math.min(0.85, fitScale));
-  const iconSz = isPip ? 14 : Math.round(50 * mScale);
-  const fontSize = isPip ? 9 : Math.max(11, Math.round(24 * mScale));
-  targetCtx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`;
-  targetCtx.textBaseline = 'middle';
+  // 3. 100% upright non-squashed markers & Chinese labels
+  const mScale = Math.max(0.28, Math.min(0.85, fitScale));
+  const iconSz = Math.round(50 * mScale);
+  const fontSize = Math.max(11, Math.round(24 * mScale));
+  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`;
+  ctx.textBaseline = 'middle';
 
   for (const m of (geom.markers || [])) {
     const [sx, sy] = svgToScreen(m.x, m.y, vb, state.flipHorizontal, state.flipVertical, state.rotationDegrees, isoY, fitScale, offX, offY);
 
-    targetCtx.beginPath();
-    targetCtx.arc(sx, sy, isPip ? (m.kind === 'boss' ? 5.5 : 4.2) : (m.isCurrent ? 14 : 10), 0, Math.PI * 2);
-    targetCtx.fillStyle = m.kind === 'boss' ? 'rgba(227,90,78,0.58)' : m.kind === 'waypoint' ? 'rgba(67,203,232,0.52)' : 'rgba(229,150,69,0.52)';
-    targetCtx.fill();
+    ctx.beginPath();
+    ctx.arc(sx, sy, m.isCurrent ? 14 : 10.5, 0, Math.PI * 2);
+    ctx.fillStyle = m.kind === 'boss' ? 'rgba(227,90,78,0.48)' : m.kind === 'waypoint' ? 'rgba(67,203,232,0.42)' : 'rgba(229,150,69,0.44)';
+    ctx.fill();
 
-    if (!isPip && m.iconDataUri) {
+    if (m.iconDataUri) {
       let img = iconImages.get(m.iconDataUri);
       if (!img) {
         img = new Image();
@@ -973,108 +693,47 @@ function drawGuideMap(targetCtx, W, H, isPip) {
         iconImages.set(m.iconDataUri, img);
       }
       if (img.complete && img.naturalWidth > 0) {
-        targetCtx.drawImage(img, sx - iconSz / 2, sy - iconSz / 2, iconSz, iconSz);
+        ctx.drawImage(img, sx - iconSz / 2, sy - iconSz / 2, iconSz, iconSz);
       }
     }
 
     if (m.label && m.kind !== 'checkpoint') {
-      const shortLbl = isPip ? m.label.replace(/^(当前|首领|任务入口|区域入口)\s*·\s*/, '') : m.label;
-      if (isPip && shortLbl.length > 5 && m.kind !== 'boss' && !m.isCurrent) continue;
-      const tw = targetCtx.measureText(shortLbl).width;
-      const lx = isPip ? Math.max(4, Math.min(W - tw - 6, sx - tw * 0.5)) : (sx + iconSz * 0.42 + 4);
-      const ly = isPip ? Math.max(10, Math.min(H - 22, sy - 9)) : sy;
-      const padX = isPip ? 3 : 6;
-      const boxH = fontSize + (isPip ? 4 : 8);
-      targetCtx.fillStyle = m.isCurrent ? 'rgba(106,81,23,0.92)' : m.kind === 'boss' ? 'rgba(84,30,27,0.90)' : m.kind === 'waypoint' ? 'rgba(19,52,61,0.88)' : 'rgba(46,35,22,0.86)';
-      roundRect(targetCtx, lx - padX, ly - boxH / 2, tw + padX * 2, boxH, isPip ? 3 : 5);
-      targetCtx.fill();
-      targetCtx.fillStyle = '#f4ebd7';
-      targetCtx.fillText(shortLbl, lx, ly + 0.5);
+      const tw = ctx.measureText(m.label).width;
+      const lx = sx + iconSz * 0.42 + 4;
+      const ly = sy;
+      const padX = 6, boxH = fontSize + 8;
+      ctx.fillStyle = m.isCurrent ? 'rgba(106,81,23,0.94)' : m.kind === 'boss' ? 'rgba(84,30,27,0.90)' : m.kind === 'waypoint' ? 'rgba(19,52,61,0.88)' : 'rgba(46,35,22,0.88)';
+      roundRect(ctx, lx - padX, ly - boxH / 2, tw + padX * 2, boxH, 5);
+      ctx.fill();
+      ctx.fillStyle = '#f4ebd7';
+      ctx.fillText(m.label, lx, ly + 0.5);
     }
   }
 
-  // 4. Auxiliary player dot on guide map
+  // 4. Live pulsing player position dot
   if (state.player) {
     const [px, py] = svgToScreen(state.player.svgX, state.player.svgY, vb, state.flipHorizontal, state.flipVertical, state.rotationDegrees, isoY, fitScale, offX, offY);
     const pulse = (Date.now() % 1600) / 1600;
     const stale = state.player.ageMs > 6000;
 
-    targetCtx.beginPath();
-    targetCtx.arc(px, py, (isPip ? 4 : 10) + pulse * (isPip ? 8 : 22), 0, Math.PI * 2);
-    targetCtx.strokeStyle = stale ? `rgba(230,198,117,${(1 - pulse) * 0.55})` : `rgba(72,245,216,${(1 - pulse) * 0.85})`;
-    targetCtx.lineWidth = isPip ? 1.4 : 2.4;
-    targetCtx.stroke();
+    ctx.beginPath();
+    ctx.arc(px, py, 10 + pulse * 24, 0, Math.PI * 2);
+    ctx.strokeStyle = stale ? `rgba(230,198,117,${(1 - pulse) * 0.55})` : `rgba(72,245,216,${(1 - pulse) * 0.85})`;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
 
-    targetCtx.beginPath();
-    targetCtx.arc(px, py, isPip ? 3.5 : 6.2, 0, Math.PI * 2);
-    targetCtx.fillStyle = stale ? '#f0cf78' : '#52ffe2';
-    targetCtx.fill();
-    targetCtx.strokeStyle = '#071418';
-    targetCtx.lineWidth = isPip ? 1.2 : 2.0;
-    targetCtx.stroke();
-  }
-  return true;
-}
+    ctx.beginPath();
+    ctx.arc(px, py, 14, 0, Math.PI * 2);
+    ctx.fillStyle = stale ? 'rgba(230,198,117,0.22)' : 'rgba(72,245,216,0.28)';
+    ctx.fill();
 
-function render() {
-  const r = stage.getBoundingClientRect();
-  const W = r.width, H = r.height;
-  const emptyTip = document.getElementById('emptyTip');
-  const pipTag = document.getElementById('pipTag');
-
-  const hasGuide = !!(state && state.hasMap && geom && path2d);
-  const hasLive = !!(liveMap && liveMap.activePixels >= 8);
-
-  // If user chose 'guide' but entered an unmapped zone, auto-show real map
-  const effectiveMain = (viewMode === 'guide' && hasGuide) ? 'guide' : (hasLive ? 'real' : (hasGuide ? 'guide' : 'none'));
-
-  if (effectiveMain === 'real') {
-    emptyTip.style.display = 'none';
-    drawRealMap(ctx, W, H, false);
-    if (hasGuide) {
-      showPip(true);
-      pipTag.textContent = '2.5D 攻略罗盘 · 点此放大';
-      const pr = pipCard.getBoundingClientRect();
-      drawGuideMap(pipCtx, pr.width, pr.height, true);
-    } else {
-      showPip(false);
-    }
-  } else if (effectiveMain === 'guide') {
-    emptyTip.style.display = 'none';
-    drawGuideMap(ctx, W, H, false);
-    if (hasLive) {
-      showPip(true);
-      pipTag.textContent = '实时真地图 · 点此切回';
-      const pr = pipCard.getBoundingClientRect();
-      drawRealMap(pipCtx, pr.width, pr.height, true);
-    } else {
-      showPip(false);
-    }
-  } else {
-    ctx.clearRect(0, 0, W, H);
-    showPip(false);
-    emptyTip.style.display = 'flex';
-    if (state && !state.hasMap && state.zoneTitle) {
-      emptyTip.textContent = `当前已进入「${state.zoneTitle}」\n正在读取右上角小地图实时拼图...\n（走两步即可自动显示实时地形与零漂移定位）`;
-    } else {
-      emptyTip.textContent = '等待读取游戏右上角小地图...';
-    }
-  }
-}
-
-let pipShown = false;
-function showPip(show) {
-  if (show === pipShown) return;
-  pipShown = show;
-  pipCard.style.display = show ? 'block' : 'none';
-  if (show) {
-    const dpr = window.devicePixelRatio || 1;
-    const pr = pipCard.getBoundingClientRect();
-    if (pr.width > 0 && pr.height > 0) {
-      pipCanvas.width = Math.max(1, Math.round(pr.width * dpr));
-      pipCanvas.height = Math.max(1, Math.round(pr.height * dpr));
-      pipCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
+    ctx.beginPath();
+    ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+    ctx.fillStyle = stale ? '#f0cf78' : '#52ffe2';
+    ctx.fill();
+    ctx.strokeStyle = '#071418';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
   }
 }
 
@@ -1101,28 +760,9 @@ async function fetchGeometry(mapFile) {
       geom = data;
       path2d = new Path2D(data.pathData);
       loadedMapFile = data.mapFile;
+      resetView();
     }
   } catch {}
-}
-
-async function fetchLiveMap() {
-  if (fetchingLiveMap) return;
-  fetchingLiveMap = true;
-  try {
-    const r = await fetch('/api/live-map', { cache: 'no-store' });
-    if (!r.ok) return;
-    const data = await r.json();
-    if (data && data.version) {
-      liveMap = data;
-      loadedLiveVersion = data.version;
-    } else {
-      liveMap = null;
-      loadedLiveVersion = 0;
-    }
-  } catch {}
-  finally {
-    fetchingLiveMap = false;
-  }
 }
 
 async function pollState() {
@@ -1135,28 +775,39 @@ async function pollState() {
     document.getElementById('connDot').classList.remove('offline');
     document.getElementById('chapterPill').textContent = state.hasMap
       ? `第 ${state.chapterNumber} 章 · ${String(state.taskNumber).padStart(2,'0')}`
-      : '实时真地图';
+      : '无预设图';
     document.getElementById('zoneName').textContent = state.zoneTitle || '未知区域';
     document.getElementById('statusText').textContent = state.alignStatus || '已同步';
 
     const normDeg = (((Math.round(state.rotationDegrees) % 360) + 540) % 360) - 180;
     document.getElementById('orientBadge').textContent = (state.flipHorizontal ? '镜像 ' : '') + normDeg + '°';
     document.getElementById('btnCand').disabled = !state.hasCandidates;
-    document.getElementById('btnTrack').classList.toggle('active', !!state.liveTrackEnabled);
-    document.getElementById('btnTrack').textContent = state.liveTrackEnabled ? '追踪:开' : '追踪:关';
 
-    updateHudBadges();
+    const pb = document.getElementById('playerBadge');
+    const tb = document.getElementById('targetBadge');
+    if (state.hasMap && state.player) {
+      pb.style.display = 'block';
+      const sec = Math.max(0, Math.round(state.player.ageMs / 1000));
+      const src = state.player.source || '拼图联动';
+      pb.textContent = `当前位置 · ${src} ${state.player.confidence}%${sec > 4 ? ` (${sec}秒前)` : ''}`;
+    } else if (state.hasMap && state.liveTrackEnabled) {
+      pb.style.display = 'block';
+      pb.textContent = '定位中（按 Tab 露出轮廓即可秒锁）';
+    } else {
+      pb.style.display = 'none';
+    }
+
+    if (state.hasMap && state.targetLabel && typeof state.targetBearingRad === 'number') {
+      tb.style.display = 'block';
+      tb.textContent = `↗ ${state.targetLabel}`;
+    } else {
+      tb.style.display = 'none';
+    }
 
     if (state.hasMap && state.mapFile && state.mapFile !== loadedMapFile) {
       await fetchGeometry(state.mapFile);
     } else if (!state.hasMap) {
       geom = null; path2d = null; loadedMapFile = null;
-    }
-
-    if (state.liveMapVersion > 0 && state.liveMapVersion !== loadedLiveVersion) {
-      await fetchLiveMap();
-    } else if (state.liveMapVersion === 0 && liveMap !== null) {
-      liveMap = null; loadedLiveVersion = 0; renderedLiveVersion = -1;
     }
 
     render();
@@ -1169,19 +820,16 @@ async function pollState() {
   }
 }
 
-// Keep screen awake on supported mobile browsers (Wake Lock API)
 async function requestWakeLock() {
   try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch {}
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') requestWakeLock(); });
 requestWakeLock();
 
-updateViewButton();
 resizeCanvas();
 pollState();
 setInterval(pollState, 360);
-// Smooth 15fps pulse ring animation
-setInterval(() => { if ((liveMap && liveMap.activePixels >= 8) || (state && state.player)) render(); }, 66);
+setInterval(() => { if (state && state.player) render(); }, 66);
 </script>
 </body>
 </html>
